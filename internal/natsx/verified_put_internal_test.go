@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -305,6 +306,78 @@ func (e *putVerifyEnv) storedMetaMessages(t *testing.T, bucket, name string) uin
 		t.Fatal(err)
 	}
 	return info.State.Subjects[subject]
+}
+
+// TestVerifiedPutRetireFailureStillSucceeds pins the post-commit retire
+// tolerance (put_verify.go, step 5): the retire step runs only after the new
+// meta committed, so its failure must never fail the write — the new object
+// is committed and whole either way, the replaced version's chunks stay as
+// garbage for the sweep, and the failure is recorded as a WARN for the
+// operator. The mutation "make retireCommitted return its error" turns this
+// test red.
+func TestVerifiedPutRetireFailureStillSucceeds(t *testing.T) {
+	env := newPutVerifyEnv(t, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bucket := env.wsBucketName()
+	const name = "uploads/retire-failure"
+
+	// Capture the WARN the tolerance records; the reason label only, never
+	// a chunk subject or object name.
+	var logs bytes.Buffer
+	previousLog := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLog) })
+
+	previous := verifiedPayload("previous-version", 300<<10)
+	prevInfo, _, err := VerifiedPut(ctx, env.js, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(previous))
+	if err != nil {
+		t.Fatalf("write previous version: %v", err)
+	}
+
+	retired := ""
+	retire := func(_ context.Context, previousNUID string) error {
+		retired = previousNUID
+		return errors.New("injected retire failure")
+	}
+	payload := verifiedPayload("retire-failure", 300<<10)
+	info, _, err := VerifiedPut(ctx, env.js, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(payload), WithVerifiedRetire(retire))
+	if err != nil {
+		t.Fatalf("VerifiedPut = %v, want success despite the failed retire", err)
+	}
+
+	// The retire step ran, with the replaced version's NUID.
+	if retired != prevInfo.NUID {
+		t.Fatalf("the retire step ran for %q, want the previous version's NUID %q", retired, prevInfo.NUID)
+	}
+	// The committed object reads back intact through nats.go's own reader,
+	// which verifies the digest at end of stream.
+	raw := env.rawStore(t, bucket)
+	got, rerr := raw.GetBytes(ctx, name)
+	if rerr != nil {
+		t.Fatalf("read the committed object: %v", rerr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("committed object = %d bytes, want the written %d", len(got), len(payload))
+	}
+	current, gerr := raw.GetInfo(ctx, name)
+	if gerr != nil || current.NUID != info.NUID {
+		t.Fatalf("committed meta = %+v (%v), want nuid %q", current, gerr, info.NUID)
+	}
+	// The replaced version's chunks stay as garbage for the sweep: the
+	// failed retire purged nothing of them.
+	if held := env.storedChunkMessages(t, bucket, prevInfo.NUID); held != uint64(prevInfo.Chunks) {
+		t.Fatalf("the failed retire left %d of the replaced version's %d chunks", held, prevInfo.Chunks)
+	}
+
+	// The failure was recorded once, as a WARN with the reason label only.
+	log := logs.String()
+	if strings.Count(log, "natsx: retired object chunk cleanup failed; sweep will retry") != 1 {
+		t.Fatalf("the failed retire recorded %d WARN lines, want exactly one:\n%s", strings.Count(log, "natsx: retired object chunk cleanup failed; sweep will retry"), log)
+	}
+	if !strings.Contains(log, "reason=nats") {
+		t.Fatalf("the WARN did not carry its reason label:\n%s", log)
+	}
 }
 
 // TestVerifiedPutFormatMatchesNatsGo pins the wire format: an object
