@@ -14,6 +14,7 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
+	"github.com/laenenai/agent-runtime/internal/sandbox/proto"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/testenv"
 )
@@ -82,6 +83,69 @@ func TestNodeCannotWriteAnotherNodesHeartbeat(t *testing.T) {
 		t.Run(config.name, func(t *testing.T) {
 			assertPublishDenied(t, config.env, "node-a", "$KV.sandbox_nodes.b")
 			assertPublishDenied(t, config.env, "node-a", "$KV.sandbox_nodes.dev-1")
+		})
+	}
+}
+
+// TestOnlyRuntimePublishesArchivedConfirmations pins the backstop archive
+// confirmation's subject in both configs: no node may publish
+// sandbox.node.*.*.archived — neither its own subject nor another node's —
+// only the runtime may; and each node may subscribe only its own id, so a
+// compromised node can neither forge a confirmation another node would
+// trust nor swallow the one addressed to it.
+func TestOnlyRuntimePublishesArchivedConfirmations(t *testing.T) {
+	for _, config := range []struct {
+		name string
+		env  *testenv.DevConfig
+	}{{"dev", testenv.NATSDevConfig(t)}, {"lab", testenv.NATSLabConfig(t)}} {
+		t.Run(config.name, func(t *testing.T) {
+			nodes := []struct{ id, identity string }{
+				{"dev-1", "node-dev-1"}, {"a", "node-a"}, {"b", "node-b"},
+			}
+			for _, node := range nodes {
+				assertPublishDenied(t, config.env, node.identity, proto.SubjArchived(node.id, "s1"))
+				for _, other := range nodes {
+					if other.id == node.id {
+						continue
+					}
+					assertPublishDenied(t, config.env, node.identity, proto.SubjArchived(other.id, "s1"))
+				}
+			}
+
+			// Only the runtime may publish the confirmation, and the node
+			// that reported the expiry receives it on its own subject.
+			own, err := config.env.Connect(t, "node-a").SubscribeSync(proto.SubjArchived("a", "s1"))
+			if err != nil {
+				t.Fatalf("node-a subscribing to its own archived subject: %v", err)
+			}
+			t.Cleanup(func() { _ = own.Unsubscribe() })
+			runtime := config.env.Connect(t, "runtime")
+			if err := runtime.Publish(proto.SubjArchived("a", "s1"), []byte("claim1")); err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.FlushTimeout(2 * time.Second); err != nil || runtime.LastError() != nil {
+				t.Fatalf("runtime publishing an archive confirmation: flush=%v last=%v", err, runtime.LastError())
+			}
+			if m, err := own.NextMsg(5 * time.Second); err != nil || string(m.Data) != "claim1" {
+				t.Fatalf("node-a receiving the archive confirmation: msg=%v err=%v", m, err)
+			}
+
+			// Each node may subscribe only its own archived subject.
+			for _, node := range nodes {
+				nodeOwn, err := config.env.Connect(t, node.identity).SubscribeSync(proto.SubjArchived(node.id, "s2"))
+				if err != nil {
+					t.Fatalf("%s subscribing to its own archived subject: %v", node.identity, err)
+				}
+				t.Cleanup(func() { _ = nodeOwn.Unsubscribe() })
+				assertSubscribeAllowed(t, nodeOwn)
+				for _, other := range nodes {
+					if other.id == node.id {
+						continue
+					}
+					assertSubscribeDenied(t, config.env.Connect(t, node.identity), proto.SubjArchived(other.id, "s1"))
+				}
+				assertSubscribeDenied(t, config.env.Connect(t, node.identity), "sandbox.node.*.*.archived")
+			}
 		})
 	}
 }
