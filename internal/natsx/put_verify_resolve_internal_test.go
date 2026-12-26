@@ -18,6 +18,16 @@ import (
 // before anything is purged. Purging on the failure alone is how a
 // committed object's only chunks were destroyed — the hollow object the lab
 // incident (2026-12-25, pn55) left behind.
+//
+// The deciding read must also be leader-handled. nats.go serves
+// Stream.GetLastMsgForSubject through $JS.API.DIRECT.GET on every object
+// stream (they are all created with AllowDirect), and on a replicated
+// stream any replica may answer that path from its own state: an R3
+// follower that has not seen the just-committed meta answers with the
+// replaced version's record, or with none at all — indistinguishable from
+// "the commit never happened", and exactly the answer whose purge destroys
+// the committed object's only chunks. The resolve therefore reads through
+// $JS.API.STREAM.MSG.GET.<stream>, which the stream's leader alone answers.
 
 // isMetaPublishSubject reports whether subject is one object name's meta
 // subject ("$O.<bucket>.M.<name>"), the commit publish of a verified write.
@@ -88,44 +98,76 @@ func armVerifiedMetaRejection(t *testing.T) (disarm func(), ownNUID *string) {
 	return disarm, &id
 }
 
-// resolveFaultJS wraps one JetStream context so the meta-commit resolve's
-// stream read can fail on demand: every stream the wrapper hands out fails
-// GetLastMsgForSubject on a meta subject once, after the publish hook arms
-// it — the read that would otherwise decide whether the commit happened.
-// The fault and the hook run in the verified writer's own goroutine, so
-// the flag needs no lock.
-type resolveFaultJS struct {
-	jetstream.JetStream
-	failMetaRead bool
+// armVerifiedResolveRecorder records every JetStream API subject the
+// resolve's deciding read requests, so a test can prove the resolve used
+// the leader-handled $JS.API.STREAM.MSG.GET.<stream> and never the
+// replica-answered $JS.API.DIRECT.GET. The previous seam is restored on
+// cleanup; the recorder itself changes no behaviour.
+func armVerifiedResolveRecorder(t *testing.T) (disarm func(), requested func() []string) {
+	t.Helper()
+	previous := verifiedResolveRequest
+	var subjects []string
+	verifiedResolveRequest = func(ctx context.Context, nc *nats.Conn, subj string, data []byte) (*nats.Msg, error) {
+		subjects = append(subjects, subj)
+		return previous(ctx, nc, subj, data)
+	}
+	var once bool
+	disarm = func() {
+		if !once {
+			once = true
+			verifiedResolveRequest = previous
+		}
+	}
+	t.Cleanup(disarm)
+	return disarm, func() []string { return subjects }
 }
 
-func (j *resolveFaultJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+// directFaultJS wraps one JetStream context so its streams answer
+// GetLastMsgForSubject — the read nats.go serves through
+// $JS.API.DIRECT.GET on every object stream — with the answer a lagging
+// replica holds once the new version's meta has committed: the replaced
+// version's record, or none at all. The fault is armed by the meta publish
+// itself, so the writer's earlier baseline read still sees the truth. Every
+// other operation passes through to the real server. The resolve must never
+// consult this path; the hook, the fault flag and the resolve all run in the
+// verified writer's own goroutine, so the state needs no lock.
+type directFaultJS struct {
+	jetstream.JetStream
+	armed bool
+	// empty selects which stale answer the replica gives: no record at all
+	// (true) or the replaced version's record (false).
+	empty bool
+	stale *jetstream.RawStreamMsg
+}
+
+func (j *directFaultJS) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
 	stream, err := j.JetStream.Stream(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	return &resolveFaultStream{Stream: stream, owner: j}, nil
+	return &directFaultStream{Stream: stream, owner: j}, nil
 }
 
-type resolveFaultStream struct {
+type directFaultStream struct {
 	jetstream.Stream
-	owner *resolveFaultJS
+	owner *directFaultJS
 }
 
-func (s *resolveFaultStream) GetLastMsgForSubject(ctx context.Context, subject string) (*jetstream.RawStreamMsg, error) {
-	if s.owner.failMetaRead && isMetaPublishSubject(subject) {
-		s.owner.failMetaRead = false
-		return nil, errors.New("injected meta read failure")
+func (s *directFaultStream) GetLastMsgForSubject(ctx context.Context, subject string) (*jetstream.RawStreamMsg, error) {
+	if s.owner.armed && isMetaPublishSubject(subject) {
+		if s.owner.empty {
+			return nil, jetstream.ErrMsgNotFound
+		}
+		return s.owner.stale, nil
 	}
 	return s.Stream.GetLastMsgForSubject(ctx, subject)
 }
 
-// armVerifiedMetaDropUnreadableResolve drops the next verified write's meta
-// reply AND makes the resolve's read of the current meta fail: the writer
-// lost the commit's acknowledgement and cannot read the stream to decide
-// whether the commit happened. It records the NUID whose chunks that write
+// armVerifiedMetaReplyDropStaleDirect drops the next verified write's meta
+// reply and, at that same moment, freezes the wrapper's direct-path answer
+// at its pre-commit state. It records the NUID whose chunks that write
 // published.
-func armVerifiedMetaDropUnreadableResolve(t *testing.T, faults *resolveFaultJS) (disarm func(), ownNUID *string) {
+func armVerifiedMetaReplyDropStaleDirect(t *testing.T, faults *directFaultJS) (disarm func(), ownNUID *string) {
 	t.Helper()
 	previous := verifiedPublishTestHook
 	armed := true
@@ -142,11 +184,56 @@ func armVerifiedMetaDropUnreadableResolve(t *testing.T, faults *resolveFaultJS) 
 		}
 		armed = false
 		m.Reply = ""
-		faults.failMetaRead = true
+		faults.armed = true
 	}
 	disarm = func() {
 		armed = false
+		faults.armed = false
 		verifiedPublishTestHook = previous
+	}
+	t.Cleanup(disarm)
+	return disarm, &id
+}
+
+// armVerifiedMetaDropUnreadableResolve drops the next verified write's meta
+// reply AND makes the resolve's leader-handled read fail: the writer lost
+// the commit's acknowledgement and cannot read the stream to decide whether
+// the commit happened. It records the NUID whose chunks that write
+// published. The hook and the fault run in the verified writer's own
+// goroutine, so the flag needs no lock.
+func armVerifiedMetaDropUnreadableResolve(t *testing.T) (disarm func(), ownNUID *string) {
+	t.Helper()
+	previousRequest := verifiedResolveRequest
+	previousHook := verifiedPublishTestHook
+	failRead := false
+	armed := true
+	id := ""
+	verifiedResolveRequest = func(ctx context.Context, nc *nats.Conn, subj string, data []byte) (*nats.Msg, error) {
+		if failRead {
+			failRead = false
+			return nil, errors.New("injected leader read failure")
+		}
+		return previousRequest(ctx, nc, subj, data)
+	}
+	verifiedPublishTestHook = func(m *nats.Msg) {
+		if isChunkSubject(m.Subject) {
+			if seen := chunkSubjectID(m.Subject); seen != "" {
+				id = seen
+			}
+			return
+		}
+		if !armed || !isMetaPublishSubject(m.Subject) {
+			return
+		}
+		armed = false
+		m.Reply = ""
+		failRead = true
+	}
+	disarm = func() {
+		armed = false
+		failRead = false
+		verifiedPublishTestHook = previousHook
+		verifiedResolveRequest = previousRequest
 	}
 	t.Cleanup(disarm)
 	return disarm, &id
@@ -213,6 +300,100 @@ func TestVerifiedPutLostMetaAckResolvesCommit(t *testing.T) {
 	// The previous version was retired once the commit proved durable.
 	if held := env.storedChunkMessages(t, bucket, prevInfo.NUID); held != 0 {
 		t.Fatalf("the resolved commit left %d retired chunk messages behind", held)
+	}
+}
+
+// TestVerifiedPutResolveReadsThroughTheLeader is the review's
+// critical fix: the resolve must decide from a leader-handled read, never
+// from the direct path a lagging replica can answer. The meta reply is
+// dropped after the server committed it, and the direct path is frozen at
+// its pre-commit answer — the replaced version's record, or no record at
+// all. Switching the resolve back to Stream.GetLastMsgForSubject makes the
+// frozen answer decide, purges the committed object's only chunks, and
+// turns this test red; the recorder proves no $JS.API.DIRECT.GET request
+// was made at all.
+func TestVerifiedPutResolveReadsThroughTheLeader(t *testing.T) {
+	for _, fault := range []struct {
+		name  string
+		empty bool
+	}{
+		{name: "stale meta record", empty: false},
+		{name: "no meta record", empty: true},
+	} {
+		t.Run(fault.name, func(t *testing.T) {
+			env := newPutVerifyEnv(t, 0)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			armVerifiedAckWait(t, 250*time.Millisecond)
+			bucket := env.wsBucketName()
+			const name = "uploads/leader-resolve"
+
+			previous := verifiedPayload("previous-version", 300<<10)
+			prevInfo, _, err := VerifiedPut(ctx, env.js, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(previous))
+			if err != nil {
+				t.Fatalf("write previous version: %v", err)
+			}
+			// Freeze what a lagging replica still holds once the new
+			// version's meta commits: the replaced version's record.
+			stream, serr := env.js.Stream(ctx, "OBJ_"+bucket)
+			if serr != nil {
+				t.Fatal(serr)
+			}
+			stale, merr := stream.GetLastMsgForSubject(ctx, objectMetaSubject(bucket, name))
+			if merr != nil {
+				t.Fatal(merr)
+			}
+
+			faults := &directFaultJS{JetStream: env.js, empty: fault.empty, stale: stale}
+			stopRecord, requested := armVerifiedResolveRecorder(t)
+			disarm, _ := armVerifiedMetaReplyDropStaleDirect(t, faults)
+			payload := verifiedPayload("leader-resolve", 300<<10)
+			info, seq, err := VerifiedPut(ctx, faults, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(payload))
+			disarm()
+			stopRecord()
+			if err != nil {
+				t.Fatalf("write resolved through the direct read: %v", err)
+			}
+
+			// The committed object reads back intact through nats.go's own
+			// reader, which verifies the digest at end of stream.
+			raw := env.rawStore(t, bucket)
+			got, rerr := raw.GetBytes(ctx, name)
+			if rerr != nil {
+				t.Fatalf("read the committed object: %v", rerr)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatalf("committed object = %d bytes, want the written %d", len(got), len(payload))
+			}
+			current, gerr := raw.GetInfo(ctx, name)
+			if gerr != nil || current.NUID != info.NUID {
+				t.Fatalf("committed meta = %+v (%v), want nuid %q", current, gerr, info.NUID)
+			}
+			committed, merr := stream.GetLastMsgForSubject(ctx, objectMetaSubject(bucket, name))
+			if merr != nil {
+				t.Fatal(merr)
+			}
+			if seq != committed.Sequence {
+				t.Fatalf("reported sequence = %d, want the committed meta's %d", seq, committed.Sequence)
+			}
+			// The previous version was retired once the commit proved durable.
+			if held := env.storedChunkMessages(t, bucket, prevInfo.NUID); held != 0 {
+				t.Fatalf("the resolved commit left %d retired chunk messages behind", held)
+			}
+
+			// The resolve read the leader-handled form — exactly one request
+			// to $JS.API.STREAM.MSG.GET.<stream> — and no direct-get at all.
+			subjects := requested()
+			want := "$JS.API.STREAM.MSG.GET.OBJ_" + bucket
+			if len(subjects) != 1 || subjects[0] != want {
+				t.Fatalf("the resolve requested %v, want exactly [%s]", subjects, want)
+			}
+			for _, subject := range subjects {
+				if strings.Contains(subject, "DIRECT.GET") {
+					t.Fatalf("the resolve used the direct get subject %q", subject)
+				}
+			}
+		})
 	}
 }
 
@@ -286,10 +467,9 @@ func TestVerifiedPutUnresolvedMetaPurgesNothing(t *testing.T) {
 		t.Fatalf("write previous version: %v", err)
 	}
 
-	faults := &resolveFaultJS{JetStream: env.js}
-	disarm, own := armVerifiedMetaDropUnreadableResolve(t, faults)
+	disarm, own := armVerifiedMetaDropUnreadableResolve(t)
 	payload := verifiedPayload("unresolved-meta", 300<<10)
-	info, _, err := VerifiedPut(ctx, faults, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(payload))
+	info, _, err := VerifiedPut(ctx, env.js, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(payload))
 	disarm()
 	if !errors.Is(err, ErrPutUnacknowledged) {
 		t.Fatalf("unresolved meta commit = %v, want the transient ErrPutUnacknowledged", err)

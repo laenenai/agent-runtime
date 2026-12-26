@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -94,6 +95,15 @@ var putVerifyTestHook func(ctx context.Context, js jetstream.JetStream, bucket s
 // publish the server ingests but never acknowledges — and to place
 // barriers between concurrent writers.
 var verifiedPublishTestHook func(m *nats.Msg)
+
+// verifiedResolveRequest sends one request-reply round trip for the resolve's
+// deciding read of the current meta (put_verify.go, step 4). Production uses
+// the bucket's own connection; tests replace it to fault the read itself —
+// an unreadable stream, a lost reply — and to record which JetStream API
+// subjects the resolve used.
+var verifiedResolveRequest = func(ctx context.Context, nc *nats.Conn, subj string, data []byte) (*nats.Msg, error) {
+	return nc.RequestWithContext(ctx, subj, data)
+}
 
 // objectChunkSubject is the subject one object version's chunk messages are
 // stored under.
@@ -254,6 +264,78 @@ func verifiedCASConflict(err error) bool {
 			apiErr.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequenceConstant)
 }
 
+// verifiedStreamMsgGetPrefix is the leader-handled form of "read the last
+// message on one subject": a request to $JS.API.STREAM.MSG.GET.<stream> with
+// {"last_by_subj": <subject>}. The direct form
+// ($JS.API.DIRECT.GET.<stream>.<subject>), which nats.go's
+// GetLastMsgForSubject prefers on every object stream (they are all created
+// with AllowDirect), is answered by any replica from its own state: a
+// lagging R3 follower that has not seen a just-committed meta answers with
+// the replaced version's record or none at all. The resolve decides
+// whether to purge a write's own chunks on this read, so only the
+// leader-handled form — answered by the stream's leader, linearizable with
+// the commit being resolved — may make that decision.
+const verifiedStreamMsgGetPrefix = "$JS.API.STREAM.MSG.GET."
+
+// verifiedLastBySubjectRequest is the body of a leader-handled last-message
+// read, the same JSON shape nats.go's own stream message get sends.
+type verifiedLastBySubjectRequest struct {
+	LastFor string `json:"last_by_subj"`
+}
+
+// verifiedStreamMsgGetResponse is the server's answer to that read: an
+// error or the stored message, never both, in the same JSON shape nats.go's
+// own stream message get parses.
+type verifiedStreamMsgGetResponse struct {
+	Error *jetstream.APIError `json:"error"`
+	Msg   *struct {
+		Subject  string `json:"subject"`
+		Sequence uint64 `json:"seq"`
+		Data     []byte `json:"data"`
+	} `json:"message"`
+}
+
+// verifiedLeaderLastMsg reads the last message stored on one subject of
+// stream through the leader-handled form described at
+// verifiedStreamMsgGetPrefix, on nc. Its error semantics match nats.go's
+// own non-direct GetLastMsgForSubject: the server's message-not-found
+// refusal maps to jetstream.ErrMsgNotFound — from the leader, unlike the
+// direct form, that refusal proves no message is committed on the subject —
+// every other server error is returned as-is, and a reply that carries
+// neither an error nor a message is refused rather than guessed at. The
+// round trip is bounded by ctx's deadline, which the resolve always sets.
+func verifiedLeaderLastMsg(ctx context.Context, nc *nats.Conn, stream, subject string) (*jetstream.RawStreamMsg, error) {
+	if !ValidID(strings.TrimPrefix(stream, "OBJ_")) {
+		return nil, fmt.Errorf("natsx: resolve stream: %w", ErrInvalidID)
+	}
+	req, err := json.Marshal(verifiedLastBySubjectRequest{LastFor: subject})
+	if err != nil {
+		return nil, fmt.Errorf("natsx: encode resolve read: %w", err)
+	}
+	resp, rerr := verifiedResolveRequest(ctx, nc, verifiedStreamMsgGetPrefix+stream, req)
+	if rerr != nil {
+		return nil, rerr
+	}
+	var body verifiedStreamMsgGetResponse
+	if uerr := json.Unmarshal(resp.Data, &body); uerr != nil {
+		return nil, fmt.Errorf("natsx: resolve read: %w", uerr)
+	}
+	if body.Error != nil {
+		if body.Error.ErrorCode == jetstream.JSErrCodeMessageNotFound {
+			return nil, jetstream.ErrMsgNotFound
+		}
+		return nil, body.Error
+	}
+	if body.Msg == nil {
+		return nil, fmt.Errorf("natsx: resolve read: %w", jetstream.ErrInvalidJetStreamResponse)
+	}
+	return &jetstream.RawStreamMsg{
+		Subject:  body.Msg.Subject,
+		Sequence: body.Msg.Sequence,
+		Data:     body.Msg.Data,
+	}, nil
+}
+
 // VerifiedPutOpt configures one VerifiedPut.
 type VerifiedPutOpt func(*verifiedPutOpts)
 
@@ -288,14 +370,19 @@ func WithVerifiedRetire(retire func(ctx context.Context, previousNUID string) er
 //     under Nats-Expected-Last-Subject-Sequence set to the baseline. An
 //     error or a missing reply on this publish is ambiguous — the server
 //     may have committed the meta and lost only the acknowledgement — so
-//     it is resolved against the stream before anything is purged: a meta
-//     that names this write's NUID committed, and the write continues to
-//     step 5; a meta that names another writer's, or none at all, proves
-//     this write's own meta did not commit (or lost a later race, in which
-//     case the winner has already retired the replaced version), so only
-//     this write's own chunks are purged and the original refusal is
-//     returned — ErrPutConflict when the server named the race. A stream
-//     that cannot answer purges nothing and returns a transient error;
+//     it is resolved against the stream before anything is purged, through
+//     the leader-handled $JS.API.STREAM.MSG.GET.<stream> read (never the
+//     replica-answered direct form, which a lagging follower of a
+//     replicated stream answers with the replaced version's meta or none
+//     at all): a meta that names this write's NUID committed, and the
+//     write continues to step 5; a leader's meta that names another
+//     writer's, or none at all, proves this write's own meta did not
+//     commit (or lost a later race, in which case the winner has already
+//     retired the replaced version), so only this write's own chunks are
+//     purged and the original refusal is returned — ErrPutConflict when
+//     the server named the race. A stream that cannot answer — any error,
+//     timeout or "no responders" on the leader read — purges nothing and
+//     returns a transient error;
 //  5. only after the new meta is committed is the replaced version retired
 //     (its chunk messages purged). A retire failure leaves garbage for the
 //     sweep, never data loss;
@@ -329,10 +416,20 @@ func VerifiedPut(ctx context.Context, js jetstream.JetStream, bucket string, met
 	if err != nil {
 		return nil, 0, fmt.Errorf("natsx: open object stream for put: %w", err)
 	}
+	// The resolve's leader-handled read travels on the bucket's own
+	// connection, so an account-routed facade (RouteAccounts) reads the
+	// account that owns the bucket.
+	resolveConn := ConnForBucket(js, bucket)
+	if resolveConn == nil {
+		return nil, 0, errors.New("natsx: object put resolve: no NATS connection")
+	}
 
 	// Step 1: the compare-and-set baseline. The last message on the meta
 	// subject is the name's current version — a live object or a
-	// tombstone, whose leftover chunks a later overwrite retires too.
+	// tombstone, whose leftover chunks a later overwrite retires too. This
+	// one read may stay on the direct form: a stale baseline cannot purge
+	// anything, it can only make the compare-and-set publish below lose to
+	// the stream's actual state — a clean, retried refusal.
 	prevSeq := uint64(0)
 	prevNUID := ""
 	metaSubj := objectMetaSubject(bucket, meta.Name)
@@ -433,13 +530,18 @@ func VerifiedPut(ctx context.Context, js jetstream.JetStream, bucket string, met
 	// error or a missing reply, either of which can hide a commit the
 	// server already made — from the stream itself, never from the
 	// failure: purging on the failure alone is how a committed object's
-	// only chunks were destroyed.
+	// only chunks were destroyed. The deciding read is the leader-handled
+	// verifiedLeaderLastMsg, never the direct form a lagging replica of a
+	// replicated stream can answer with the replaced version's meta or
+	// none at all — an answer indistinguishable from "the commit never
+	// happened", and the one whose purge would destroy the committed
+	// object's only chunks.
 	resolveMetaCommit := func(perr error) (*jetstream.ObjectInfo, uint64, error) {
 		// The caller's context may be the very reason the acknowledgement
 		// was missed, so the deciding read carries its own bound.
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), putVerifyResolveTimeout)
 		defer cancel()
-		msg, rerr := stream.GetLastMsgForSubject(rctx, metaSubj)
+		msg, rerr := verifiedLeaderLastMsg(rctx, resolveConn, "OBJ_"+bucket, metaSubj)
 		if rerr != nil && !errors.Is(rerr, jetstream.ErrMsgNotFound) {
 			// The commit's outcome is unknown, so nothing is purged: a
 			// purge here could destroy a committed object's only chunks.
@@ -463,12 +565,13 @@ func VerifiedPut(ctx context.Context, js jetstream.JetStream, bucket string, met
 				return retireCommitted(msg.Sequence)
 			}
 		}
-		// No meta at all, or another writer's: this write's meta did not
-		// commit — or it committed and lost a later race, in which case the
-		// winner's own retire has already replaced the previous version.
-		// Either way only this write's own chunks are garbage: purge them
-		// and surface the original refusal, the conflict when the server
-		// named one.
+		// No meta at all, or another writer's — proven by the stream's
+		// leader, so the answer cannot be a replica's lag: this write's
+		// meta did not commit, or it committed and lost a later race, in
+		// which case the winner's own retire has already replaced the
+		// previous version. Either way only this write's own chunks are
+		// garbage: purge them and surface the original refusal, the
+		// conflict when the server named one.
 		if cerr := purgeOwn(); cerr != nil {
 			perr = errors.Join(perr, fmt.Errorf("natsx: purge refused object chunks: %w", cerr))
 		}
