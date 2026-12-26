@@ -109,8 +109,8 @@ func snapshotNames(t *testing.T) []string {
 	if err := sc.Err(); err != nil {
 		t.Fatalf("read snapshot: %v", err)
 	}
-	if len(names) != 51 {
-		t.Fatalf("snapshot has %d names, want 51", len(names))
+	if len(names) != 59 {
+		t.Fatalf("snapshot has %d names, want 59", len(names))
 	}
 	return names
 }
