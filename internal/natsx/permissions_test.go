@@ -2,6 +2,7 @@ package natsx_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"reflect"
 	"sort"
@@ -52,6 +53,97 @@ func TestDevAndLabSharedIdentityPermissionsMatch(t *testing.T) {
 				assertPublishDenied(t, config.env, node, "$O.ws-tenant.M.bmFtZQ")
 				assertPublishDenied(t, config.env, node, "$JS.API.STREAM.PURGE.OBJ_ws-tenant")
 			}
+		})
+	}
+}
+
+// assertStreamMsgGetAllowed proves one identity may publish the
+// leader-handled stream message read — the request VerifiedPut's resolve
+// sends when a meta commit's outcome is ambiguous — for one object stream,
+// by sending it and requiring the server's answer. A denied publish never
+// reaches the JetStream API: the round trip times out with the permissions
+// violation recorded on the connection, exactly like any other denied
+// publish.
+func assertStreamMsgGetAllowed(t *testing.T, dev *testenv.DevConfig, identity, bucket string) {
+	t.Helper()
+	probe := "$O." + bucket + ".M." + base64.URLEncoding.EncodeToString([]byte("resolve-probe"))
+	nc := dev.Connect(t, identity)
+	resp, err := nc.Request("$JS.API.STREAM.MSG.GET.OBJ_"+bucket,
+		[]byte(`{"last_by_subj":"`+probe+`"}`), 5*time.Second)
+	if isPermissionViolation(nc.LastError()) || (err != nil && isPermissionViolation(err)) {
+		t.Fatalf("%s leader read on OBJ_%s denied: %v", identity, bucket, nc.LastError())
+	}
+	if err != nil {
+		t.Fatalf("%s leader read on OBJ_%s: %v", identity, bucket, err)
+	}
+	if len(resp.Data) == 0 {
+		t.Fatalf("%s leader read on OBJ_%s got an empty reply", identity, bucket)
+	}
+	// Whatever the answer says about the probe subject — no message is
+	// committed there — a reply at all proves the publish was permitted and
+	// the JetStream API served it.
+}
+
+// TestVerifiedPutResolveReadAllowedForItsWriters pins the leader-handled
+// resolve read's permission in BOTH configs, for every identity whose code
+// path calls VerifiedPut: the runtime and the gateway on CORE (workspace
+// writes and the finalize copy), runtime-keys (held state) and
+// runtime-skills (the shared skill store). Without the grant, any ambiguous
+// meta commit — a lost acknowledgement, a lost compare-and-set race —
+// degrades into an unresolvable refusal the caller can only retry forever.
+// Nodes stage chunks only and never resolve a meta commit; their broader
+// MSG.GET grant is pinned by the other permission tests.
+func TestVerifiedPutResolveReadAllowedForItsWriters(t *testing.T) {
+	for _, config := range []struct {
+		name string
+		env  *testenv.DevConfig
+	}{{"dev", testenv.NATSDevConfig(t)}, {"lab", testenv.NATSLabConfig(t)}} {
+		t.Run(config.name, func(t *testing.T) {
+			dev := config.env
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			tk := tenancy.KeyFor("https://issuer.test", "t1")
+
+			// CORE: the runtime writes workspace objects and finalizes
+			// staged ones into them; the gateway writes dev-file uploads.
+			// Both resolve on the tenant's workspace stream — for the
+			// gateway through its exact per-tenant grant.
+			_, rjs := dev.Core(t)
+			if _, err := natsx.WorkspaceBucket(ctx, rjs, tk, testKeysContext(ctx, t)); err != nil {
+				t.Fatalf("create the workspace: %v", err)
+			}
+			for _, identity := range []string{"runtime", "apigw"} {
+				t.Run(identity, func(t *testing.T) {
+					assertStreamMsgGetAllowed(t, dev, identity, "ws-"+tk.String())
+				})
+			}
+
+			// KEYS: held state resolves on the tenant's held stream.
+			keysJS, err := jetstream.New(dev.Connect(t, "runtime-keys"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := keysJS.CreateOrUpdateObjectStore(ctx, jetstream.ObjectStoreConfig{
+				Bucket: "held-" + tk.String(),
+			}); err != nil {
+				t.Fatalf("create the held bucket: %v", err)
+			}
+			t.Run("runtime-keys", func(t *testing.T) {
+				assertStreamMsgGetAllowed(t, dev, "runtime-keys", "held-"+tk.String())
+			})
+
+			// SKILLS: the shared skill store resolves on the tenant's
+			// skills stream.
+			skillsJS, err := jetstream.New(dev.Connect(t, testenv.SkillStoreUser))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := natsx.SkillBucket(ctx, skillsJS, tk, testKeysContext(ctx, t)); err != nil {
+				t.Fatalf("create the skills bucket: %v", err)
+			}
+			t.Run(testenv.SkillStoreUser, func(t *testing.T) {
+				assertStreamMsgGetAllowed(t, dev, testenv.SkillStoreUser, natsx.SkillBucketName(tk))
+			})
 		})
 	}
 }
