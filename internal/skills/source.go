@@ -20,9 +20,9 @@ import (
 
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
-	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 // maxBundleBytes is the largest skill bundle a source accepts, both compressed

@@ -122,7 +122,7 @@ var covered = map[string][]string{
 // skillHashRunner runs every SH-* entry: it hashes each fixture in
 // fixtures/expected.json, and TestR1RuntimeCovered checks that the entry's
 // fixture is one of them.
-const skillHashRunner = "internal/skillhash.TestFixtures"
+const skillHashRunner = "sdk/go/core/skillhash.TestFixtures"
 
 // notInR1Runtime lists R1 IDs the runtime cannot run before the phase that
 // gives it the object they verify. Each needs the list corrected (phase R3),

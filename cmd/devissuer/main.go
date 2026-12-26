@@ -55,10 +55,10 @@ import (
 	"github.com/laenenai/agent-runtime/internal/authn"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/s3post"
-	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/sdk/go/core"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 const (

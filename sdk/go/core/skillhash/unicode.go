@@ -6,7 +6,7 @@ import (
 
 	"golang.org/x/text/unicode/norm"
 
-	"github.com/laenenai/agent-runtime/internal/skillhash/ucd"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash/ucd"
 )
 
 // category is the part of a code point's general category hash v1 acts on.

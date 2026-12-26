@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/laenenai/agent-runtime/internal/natsx"
-	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 // DefaultCacheBytes is the cache bound when none is configured: 512 MiB, as

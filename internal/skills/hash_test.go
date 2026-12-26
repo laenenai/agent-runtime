@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/laenenai/agent-runtime/internal/skillhash"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 // writeTree writes files under dir in the given order with the given mode and

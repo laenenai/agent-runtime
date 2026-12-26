@@ -11,8 +11,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 func main() {

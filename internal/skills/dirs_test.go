@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 // writeSkill creates dir/name/SKILL.md (and one resource) and returns the

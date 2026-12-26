@@ -94,20 +94,25 @@ func listWithDeps(t *testing.T, dir string) map[string][][]string {
 	return pkgs
 }
 
-// TestRuntimeImportsOnlySDKCore proves the runtime shares the SDK's signing
-// core and nothing else from the SDK module. The one exception is artctl's app
-// side, the SDK's reference app, which uses the SDK client and its generated
-// code (TestNoProtoRegisteredTwice keeps that from colliding).
+// TestRuntimeImportsOnlySDKCore proves the runtime shares only the SDK core,
+// skillhash and skillhash/ucd from the SDK module. The one exception is
+// artctl's app side, the SDK's reference app, which uses the SDK client and
+// its generated code (TestNoProtoRegisteredTwice keeps that from colliding).
 func TestRuntimeImportsOnlySDKCore(t *testing.T) {
 	root := filepath.Join("..", "..")
+	allowed := map[string]bool{
+		sdkCore:                    true,
+		sdkCore + "/skillhash":     true,
+		sdkCore + "/skillhash/ucd": true,
+	}
 	for pkg, closures := range listWithDeps(t, root) {
 		if sdkReferenceApp(pkg) {
 			continue
 		}
 		for _, deps := range closures {
 			for _, dep := range deps {
-				if hasPrefixPath(dep, sdkModule) && dep != sdkCore {
-					t.Errorf("%s depends on %s, want only %s from sdk/go", pkg, dep, sdkCore)
+				if hasPrefixPath(dep, sdkModule) && !allowed[dep] {
+					t.Errorf("%s depends on %s, want only %s, %s/skillhash or %s/skillhash/ucd from sdk/go", pkg, dep, sdkCore, sdkCore, sdkCore)
 				}
 			}
 		}
@@ -160,6 +165,29 @@ func protoFilesOfGenTree(t *testing.T, root, tree, importPrefix string) map[stri
 		t.Fatalf("scan the generated tree %s: %v", tree, err)
 	}
 	return out
+}
+
+// TestSkillhashDepsStayMinimal keeps the public skill hash implementation
+// independent of the runtime and of dependencies beyond Unicode normalisation.
+func TestSkillhashDepsStayMinimal(t *testing.T) {
+	root := filepath.Join("..", "..")
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "./...")
+	cmd.Dir = filepath.Join(root, "sdk", "go", "core", "skillhash")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list skillhash dependencies: %v\n%s", err, out)
+	}
+	allowed := map[string]bool{
+		sdkCore + "/skillhash":     true,
+		sdkCore + "/skillhash/ucd": true,
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if !allowed[dep] && !strings.HasPrefix(dep, "golang.org/x/text/") {
+			t.Errorf("skillhash depends on %s, want only standard library, %s/skillhash, %s/skillhash/ucd and golang.org/x/text/...", dep, sdkCore, sdkCore)
+		}
+	}
 }
 
 // TestNoProtoRegisteredTwice proves no binary or test binary registers one

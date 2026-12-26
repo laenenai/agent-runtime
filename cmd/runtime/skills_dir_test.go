@@ -8,8 +8,8 @@ import (
 	"testing"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 func writeRuntimeSkill(t *testing.T, dir, name string) string {

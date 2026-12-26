@@ -19,7 +19,7 @@ var ErrUnsupportedFile = errors.New("skills: bundle contains an unsupported file
 
 // WriteBundle writes fsys as a gzip-compressed tar, the form a skill source
 // downloads. The bundle's identity is the skill hash v1 manifest
-// (internal/skillhash), which hashes file names and contents rather than the
+// (sdk/go/core/skillhash), which hashes file names and contents rather than the
 // tar encoding.
 func WriteBundle(w io.Writer, fsys fs.FS) error {
 	gz := gzip.NewWriter(w)

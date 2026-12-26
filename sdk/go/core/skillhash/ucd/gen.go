@@ -3,7 +3,7 @@
 //go:generate go run gen.go
 
 // Command gen builds tables.go from the vendored Unicode 16.0.0 data. It is
-// run by `go generate ./internal/skillhash/ucd` from this directory.
+// run by `go generate ./core/skillhash/ucd` from `sdk/go`.
 package main
 
 import (
@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	ucdDir      = "../../../docs/contracts/app-runtime-v1/reference/ucd"
+	ucdDir      = "../../../../../docs/contracts/app-runtime-v1/reference/ucd"
 	categorySrc = "DerivedGeneralCategory-16.0.0.txt"
 	foldingSrc  = "CaseFolding-16.0.0.txt"
 	output      = "tables.go"

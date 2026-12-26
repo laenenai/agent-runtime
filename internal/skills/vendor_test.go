@@ -12,8 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/laenenai/agent-runtime/internal/authn"
-	"github.com/laenenai/agent-runtime/internal/skillhash"
 	"github.com/laenenai/agent-runtime/internal/skills"
+	"github.com/laenenai/agent-runtime/sdk/go/core/skillhash"
 )
 
 // vendorDir holds third-party skills adopted into the repo (see its README).
