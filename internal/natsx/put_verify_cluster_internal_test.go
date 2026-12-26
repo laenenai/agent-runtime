@@ -171,7 +171,7 @@ func TestVerifiedPutResolvesCommitOnReplicatedStream(t *testing.T) {
 
 	const name = "uploads/lost-meta-ack-r3"
 	previous := verifiedPayload("previous-version", 300<<10)
-	prevInfo, _, err := VerifiedPut(ctx, writerJS, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(previous))
+	prevInfo, prevSeq, err := VerifiedPut(ctx, writerJS, bucket, jetstream.ObjectMeta{Name: name}, bytes.NewReader(previous))
 	if err != nil {
 		t.Fatalf("write previous version on the R3 stream: %v", err)
 	}
@@ -179,8 +179,15 @@ func TestVerifiedPutResolvesCommitOnReplicatedStream(t *testing.T) {
 	// through the direct path from the connected (non-leader) server, and a
 	// momentary lag there would refuse the compare-and-set publish instead
 	// of exercising the resolve this test is about.
+	// Read through the writer's own connection: NATS prefers the local
+	// replica's direct-get responder, so this observes the writer's server,
+	// and the sequence must be the committed one, not merely present.
+	writerStream, err := writerJS.Stream(ctx, "OBJ_"+bucket)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for deadline := time.Now().Add(10 * time.Second); ; {
-		if _, err := stream.GetLastMsgForSubject(ctx, objectMetaSubject(bucket, name)); err == nil {
+		if msg, err := writerStream.GetLastMsgForSubject(ctx, objectMetaSubject(bucket, name)); err == nil && msg.Sequence == prevSeq {
 			break
 		}
 		if time.Now().After(deadline) {
