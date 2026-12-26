@@ -2,6 +2,7 @@ package baoauth
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -252,34 +253,238 @@ func TestK8sReloginOn403Once(t *testing.T) {
 	})
 }
 
-func TestCACertOnlyTrustsGivenCA(t *testing.T) {
-	trustedCA, trustedCert := newCAAndServerCert(t, "trusted")
-	otherCA, otherCert := newCAAndServerCert(t, "other")
-	_ = otherCA
-	trusted := newTLSServer(t, trustedCert)
-	other := newTLSServer(t, otherCert)
-	caFile := filepath.Join(t.TempDir(), "openbao-ca.pem")
-	if err := os.WriteFile(caFile, trustedCA, 0o600); err != nil {
-		t.Fatal(err)
+// TestConcurrent403SingleRelogin (review: a 403 re-login is keyed to the
+// token that failed): a burst of requests all rejected on one token shares
+// exactly one re-login. The first caller logs in, the rest reuse the newer
+// token without another round trip, and every request retries once with it.
+// The server holds every first attempt until the whole burst is in flight,
+// so all of them are keyed to token v1.
+func TestConcurrent403SingleRelogin(t *testing.T) {
+	jwtFile := filepath.Join(t.TempDir(), "token")
+	writeJWT(t, jwtFile, "JWT-CONCURRENCY-CANARY")
+	var logins, reads, rejected atomic.Int32
+	const requests = 20
+	var burst sync.WaitGroup
+	burst.Add(requests)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/auth/") {
+			n := logins.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"auth": map[string]any{
+					"client_token":   map[int32]string{1: "TOKEN-V1", 2: "TOKEN-V2"}[n],
+					"lease_duration": 3600,
+				},
+			})
+			return
+		}
+		reads.Add(1)
+		if r.Header.Get("X-Vault-Token") != "TOKEN-V2" {
+			rejected.Add(1)
+			burst.Done()
+			burst.Wait()
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	source, err := NewTokenSource(k8sConfig(srv.URL, jwtFile, time.Now))
+	if err != nil {
+		t.Fatalf("NewTokenSource: %v", err)
 	}
-	client, err := NewHTTPClient(caFile, 5*time.Second)
+	if _, err := source.Token(t.Context()); err != nil {
+		t.Fatalf("initial Token: %v", err)
+	}
+	if logins.Load() != 1 {
+		t.Fatalf("logins = %d before the burst, want 1", logins.Load())
+	}
+
+	reqs := make([]*http.Request, requests)
+	for i := range reqs {
+		reqs[i] = newClientRequest(t, http.MethodGet, srv.URL+"/v1/runtime/data/key", nil)
+	}
+	statuses := make([]int, requests)
+	errs := make([]error, requests)
+	var wg sync.WaitGroup
+	for i := range requests {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			res, err := Do(srv.Client(), reqs[i], source)
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer func() { _ = res.Body.Close() }()
+			statuses[i] = res.StatusCode
+		}(i)
+	}
+	wg.Wait()
+	for i := range requests {
+		if errs[i] != nil {
+			t.Errorf("request %d: %v", i, errs[i])
+			continue
+		}
+		if statuses[i] != http.StatusNoContent {
+			t.Errorf("request %d: status = %d, want one retry to succeed", i, statuses[i])
+		}
+	}
+	if got := logins.Load(); got != 2 {
+		t.Errorf("logins = %d, want exactly 2 (one re-login for the whole burst)", got)
+	}
+	if got := reads.Load(); got != 2*requests {
+		t.Errorf("reads = %d, want %d (one attempt and one retry per request)", got, 2*requests)
+	}
+	if got := rejected.Load(); got != requests {
+		t.Errorf("first attempts rejected on token v1 = %d, want %d", got, requests)
+	}
+	// A re-login keyed to the already-rejected token must reuse the newer
+	// token instead of logging in again.
+	if reloginer, ok := source.(interface {
+		Relogin(context.Context, string) error
+	}); ok {
+		if err := reloginer.Relogin(t.Context(), "TOKEN-V1"); err != nil {
+			t.Errorf("Relogin with the superseded token: %v", err)
+		}
+		if got := logins.Load(); got != 2 {
+			t.Errorf("logins = %d after reusing the newer token, want still 2", got)
+		}
+	}
+}
+
+// TestTokenUnavailableKeepsContextErrors (review: context errors stay
+// distinguishable): when a request's context is cancelled or its deadline is
+// over, the token-unavailable error still reports both the sentinel and the
+// context cause, for the static source and the Kubernetes login alike.
+func TestTokenUnavailableKeepsContextErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		expire func(context.Context) context.Context
+		want   error
+	}{
+		{"canceled", func(parent context.Context) context.Context {
+			ctx, cancel := context.WithCancel(parent)
+			cancel()
+			return ctx
+		}, context.Canceled},
+		{"deadline exceeded", func(parent context.Context) context.Context {
+			ctx, cancel := context.WithTimeout(parent, -time.Second)
+			defer cancel()
+			return ctx
+		}, context.DeadlineExceeded},
+	} {
+		t.Run("static token "+tc.name, func(t *testing.T) {
+			req := newClientRequest(t, http.MethodGet, "http://127.0.0.1:1/v1/runtime/data/key", nil).
+				WithContext(tc.expire(t.Context()))
+			res, err := Do(&http.Client{}, req, StaticToken("STATIC-TOKEN"))
+			if res != nil {
+				_ = res.Body.Close()
+			}
+			if !errors.Is(err, ErrTokenUnavailable) || !errors.Is(err, tc.want) {
+				t.Fatalf("Do error = %v, want both ErrTokenUnavailable and %v", err, tc.want)
+			}
+		})
+		t.Run("kubernetes login "+tc.name, func(t *testing.T) {
+			jwtFile := filepath.Join(t.TempDir(), "token")
+			writeJWT(t, jwtFile, "JWT-CTX-CANARY")
+			source, err := NewTokenSource(k8sConfig("http://127.0.0.1:1", jwtFile, time.Now))
+			if err != nil {
+				t.Fatalf("NewTokenSource: %v", err)
+			}
+			req := newClientRequest(t, http.MethodGet, "http://127.0.0.1:1/v1/runtime/data/key", nil).
+				WithContext(tc.expire(t.Context()))
+			res, err := Do(&http.Client{}, req, source)
+			if res != nil {
+				_ = res.Body.Close()
+			}
+			if !errors.Is(err, ErrTokenUnavailable) || !errors.Is(err, tc.want) {
+				t.Fatalf("Do error = %v, want both ErrTokenUnavailable and %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestNewHTTPClientSetsNoProxy pins the shared builder's direct transport,
+// which every OpenBao client and the Kubernetes login share: it must not
+// select a proxy at all. The behavioural cross-client check runs in
+// internal/toolgw's child process, because net/http reads HTTP(S)_PROXY once
+// per process and cannot be re-read in-process here.
+func TestNewHTTPClientSetsNoProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://proxy.invalid:9999")
+	t.Setenv("HTTPS_PROXY", "http://proxy.invalid:9999")
+	client, err := NewHTTPClient("", 5*time.Second)
 	if err != nil {
 		t.Fatalf("NewHTTPClient: %v", err)
 	}
-	client.CloseIdleConnections()
 	t.Cleanup(client.CloseIdleConnections)
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport type = %T, want *http.Transport", client.Transport)
+	}
+	if transport.Proxy != nil {
+		t.Fatal("the shared OpenBao transport must never select a proxy")
+	}
+}
 
-	req := newClientRequest(t, http.MethodGet, trusted.URL+"/v1/sys/health", nil)
-	res, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("the configured CA was not trusted: %v", err)
+// TestCACertOnlyTrustsGivenCA (review: the test must be able to tell a
+// fresh pool from the system roots plus the CA). The server presents a
+// certificate from CA X, and CA X is injected into the "system" roots
+// through the systemCertPool seam. A client that built its trust from the
+// system roots plus OPENBAO_CACERT would still reach the server; a fresh
+// pool holding only the configured CA must refuse.
+func TestCACertOnlyTrustsGivenCA(t *testing.T) {
+	caX, serverCert := newCAAndServerCert(t, "server")
+	caY, _ := newCAAndServerCert(t, "configured")
+	srv := newTLSServer(t, serverCert)
+	prev := systemCertPool
+	systemCertPool = func() (*x509.CertPool, error) {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caX) {
+			return nil, errors.New("the injected system CA PEM was not parsed")
+		}
+		return pool, nil
 	}
-	_ = res.Body.Close()
-	req = newClientRequest(t, http.MethodGet, other.URL+"/v1/sys/health", nil)
-	if res, err := client.Do(req); err == nil {
+	t.Cleanup(func() { systemCertPool = prev })
+
+	caFileFor := func(t *testing.T, pem []byte) string {
+		t.Helper()
+		caFile := filepath.Join(t.TempDir(), "openbao-ca.pem")
+		if err := os.WriteFile(caFile, pem, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return caFile
+	}
+
+	t.Run("a configured CA does not inherit the system roots", func(t *testing.T) {
+		t.Setenv("OPENBAO_CACERT", caFileFor(t, caY))
+		client, err := NewHTTPClient(os.Getenv("OPENBAO_CACERT"), 5*time.Second)
+		if err != nil {
+			t.Fatalf("NewHTTPClient: %v", err)
+		}
+		t.Cleanup(client.CloseIdleConnections)
+		req := newClientRequest(t, http.MethodGet, srv.URL+"/v1/sys/health", nil)
+		res, err := client.Do(req)
+		if err == nil {
+			_ = res.Body.Close()
+			t.Fatal("the server certificate was trusted through the system roots")
+		}
+	})
+
+	t.Run("the configured CA itself is trusted", func(t *testing.T) {
+		t.Setenv("OPENBAO_CACERT", caFileFor(t, caX))
+		client, err := NewHTTPClient(os.Getenv("OPENBAO_CACERT"), 5*time.Second)
+		if err != nil {
+			t.Fatalf("NewHTTPClient: %v", err)
+		}
+		t.Cleanup(client.CloseIdleConnections)
+		req := newClientRequest(t, http.MethodGet, srv.URL+"/v1/sys/health", nil)
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("the configured CA was not trusted: %v", err)
+		}
 		_ = res.Body.Close()
-		t.Fatal("a certificate from another CA was trusted")
-	}
+	})
 }
 
 func TestDefaultsUnchanged(t *testing.T) {

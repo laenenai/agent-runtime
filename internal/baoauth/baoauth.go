@@ -190,19 +190,42 @@ type kubernetesTokenSource struct {
 	refreshAt time.Time
 	expiresAt time.Time
 	closed    bool
+	// loginBusy and loginDone collapse concurrent logins into one round
+	// trip: the caller that sets loginBusy performs the login, the rest
+	// wait on loginDone with their own context.
+	loginBusy bool
+	loginDone chan struct{}
 }
 
 func (s *kubernetesTokenSource) Token(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	if s.closed {
-		return "", ErrTokenUnavailable
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return "", ErrTokenUnavailable
+		}
+		if now := s.now(); s.token != nil && *s.token != "" && now.Before(s.refreshAt) && now.Before(s.expiresAt) {
+			token := *s.token
+			s.mu.Unlock()
+			return token, nil
+		}
+		if s.loginBusy {
+			done := s.loginDone
+			s.mu.Unlock()
+			if err := s.awaitLogin(ctx, done); err != nil {
+				return "", err
+			}
+			continue
+		}
+		s.loginBusy = true
+		s.loginDone = make(chan struct{})
+		s.mu.Unlock()
+		token, err := s.runLogin(ctx)
+		if err != nil {
+			return "", err
+		}
+		return token, nil
 	}
-	if s.token != nil && *s.token != "" && now.Before(s.refreshAt) && now.Before(s.expiresAt) {
-		return *s.token, nil
-	}
-	return s.loginLocked(ctx)
 }
 
 // Close releases the current client token and idle login connections. The
@@ -218,41 +241,106 @@ func (s *kubernetesTokenSource) Close() error {
 	return nil
 }
 
-func (s *kubernetesTokenSource) Relogin(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return ErrTokenUnavailable
+// Relogin refreshes the client token after failed was rejected with a 403.
+// It is keyed to the token that failed: when the current token already comes
+// from a newer login it is reused without another round trip, so a burst of
+// 403s on one token shares exactly one re-login and the requests that lost
+// the race wait for that login with their own context.
+func (s *kubernetesTokenSource) Relogin(ctx context.Context, failed string) error {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return ErrTokenUnavailable
+		}
+		if s.token != nil && *s.token != "" && *s.token != failed {
+			s.mu.Unlock()
+			return nil
+		}
+		if s.loginBusy {
+			done := s.loginDone
+			s.mu.Unlock()
+			if err := s.awaitLogin(ctx, done); err != nil {
+				return err
+			}
+			continue
+		}
+		s.loginBusy = true
+		s.loginDone = make(chan struct{})
+		s.mu.Unlock()
+		_, err := s.runLogin(ctx)
+		return err
 	}
-	s.token = nil
-	s.refreshAt = time.Time{}
-	s.expiresAt = time.Time{}
-	_, err := s.loginLocked(ctx)
-	return err
 }
 
-func (s *kubernetesTokenSource) loginLocked(ctx context.Context) (string, error) {
-	token, _, err := s.login(ctx)
-	return token, err
+// awaitLogin blocks until the in-flight login finishes. A caller whose
+// context ends first still learns that: the sentinel carries the context
+// error, so context.Canceled and context.DeadlineExceeded stay
+// distinguishable.
+func (s *kubernetesTokenSource) awaitLogin(ctx context.Context, done <-chan struct{}) error {
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", ErrTokenUnavailable, ctx.Err())
+	}
 }
 
-// login is separate from loginLocked only to keep the state update small. The
-// caller holds s.mu, so concurrent readers cannot observe a partial lease.
-func (s *kubernetesTokenSource) login(ctx context.Context) (string, time.Time, error) {
+// runLogin performs one login round trip without holding the mutex, applies
+// the result under it and wakes concurrent waiters. A login that finishes
+// after Close is discarded: a closed source never hands out a token.
+func (s *kubernetesTokenSource) runLogin(ctx context.Context) (string, error) {
+	token, refreshAt, expiresAt, err := s.login(ctx)
+	s.mu.Lock()
+	switch {
+	case s.closed:
+		s.token = nil
+		s.refreshAt = time.Time{}
+		s.expiresAt = time.Time{}
+		err = ErrTokenUnavailable
+	case err != nil:
+		s.token = nil
+		s.refreshAt = time.Time{}
+		s.expiresAt = time.Time{}
+		if s.logger != nil {
+			s.logger.Warn("OpenBao Kubernetes login failed")
+		}
+	default:
+		stored := token
+		s.token = &stored
+		s.refreshAt = refreshAt
+		s.expiresAt = expiresAt
+		if s.logger != nil {
+			s.logger.Info("OpenBao Kubernetes login succeeded")
+		}
+	}
+	s.loginBusy = false
+	close(s.loginDone)
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// login performs one Kubernetes login round trip. It does not touch shared
+// state: it runs without the mutex while concurrent callers wait, and
+// runLogin applies the result.
+func (s *kubernetesTokenSource) login(ctx context.Context) (string, time.Time, time.Time, error) {
 	jwt, err := os.ReadFile(s.jwtFile) //nolint:gosec // JWTFile is operator configuration
 	if err != nil {
-		return s.loginFailed()
+		return "", time.Time{}, time.Time{}, ErrTokenUnavailable
 	}
 	defer clear(jwt)
 	if len(bytes.TrimSpace(jwt)) == 0 {
-		return s.loginFailed()
+		return "", time.Time{}, time.Time{}, ErrTokenUnavailable
 	}
 	payload, err := json.Marshal(struct {
 		Role string `json:"role"`
 		JWT  string `json:"jwt"`
 	}{Role: s.role, JWT: string(jwt)})
 	if err != nil {
-		return s.loginFailed()
+		return "", time.Time{}, time.Time{}, ErrTokenUnavailable
 	}
 	defer clear(payload)
 	reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
@@ -260,21 +348,24 @@ func (s *kubernetesTokenSource) login(ctx context.Context) (string, time.Time, e
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, //nolint:gosec // validated operator-configured OpenBao endpoint
 		s.address+"/v1/auth/"+s.mount+"/login", bytes.NewReader(payload))
 	if err != nil {
-		return s.loginFailed()
+		return "", time.Time{}, time.Time{}, ErrTokenUnavailable
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	res, err := s.client.Do(req) //nolint:gosec // validated OpenBao login URL
 	if err != nil {
-		return s.loginFailed()
+		return "", time.Time{}, time.Time{}, loginError(err)
 	}
 	defer func() { _ = res.Body.Close() }()
 	if res.StatusCode != http.StatusOK {
-		return s.loginFailed()
+		return "", time.Time{}, time.Time{}, ErrTokenUnavailable
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, maxResponse+1))
-	if err != nil || len(raw) > maxResponse {
-		return s.loginFailed()
+	if err != nil {
+		return "", time.Time{}, time.Time{}, loginError(err)
+	}
+	if len(raw) > maxResponse {
+		return "", time.Time{}, time.Time{}, ErrTokenUnavailable
 	}
 	defer clear(raw)
 	var doc struct {
@@ -285,28 +376,25 @@ func (s *kubernetesTokenSource) login(ctx context.Context) (string, time.Time, e
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil || doc.Auth.ClientToken == "" ||
 		doc.Auth.LeaseDuration <= 0 || doc.Auth.LeaseDuration > maxLeaseSecs {
-		return s.loginFailed()
+		return "", time.Time{}, time.Time{}, ErrTokenUnavailable
 	}
 	now := s.now()
 	lease := time.Duration(doc.Auth.LeaseDuration) * time.Second
-	token := doc.Auth.ClientToken
-	s.token = &token
-	s.expiresAt = now.Add(lease)
-	s.refreshAt = now.Add(refreshDelay(lease))
-	if s.logger != nil {
-		s.logger.Info("OpenBao Kubernetes login succeeded")
-	}
-	return token, s.refreshAt, nil
+	return doc.Auth.ClientToken, now.Add(refreshDelay(lease)), now.Add(lease), nil
 }
 
-func (s *kubernetesTokenSource) loginFailed() (string, time.Time, error) {
-	s.token = nil
-	s.refreshAt = time.Time{}
-	s.expiresAt = time.Time{}
-	if s.logger != nil {
-		s.logger.Warn("OpenBao Kubernetes login failed")
+// loginError keeps a caller's cancelled or expired context distinguishable
+// next to the token-unavailable sentinel. Only the context error is carried:
+// the transport error names the request URL, which belongs in no error.
+func loginError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%w: %w", ErrTokenUnavailable, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %w", ErrTokenUnavailable, context.DeadlineExceeded)
+	default:
+		return ErrTokenUnavailable
 	}
-	return "", time.Time{}, ErrTokenUnavailable
 }
 
 func refreshDelay(lease time.Duration) time.Duration {
@@ -325,17 +413,21 @@ func refreshDelay(lease time.Duration) time.Duration {
 }
 
 // Do authenticates one request. Kubernetes auth re-logs in and retries once
-// after a 403; static-token behavior remains a single request. A request body
+// after a 403; static-token behavior remains a single request. The re-login
+// is keyed to the token the rejected request used, so a burst of 403s shares
+// one login and an already-refreshed token is reused as-is. A request body
 // is replayed only through http.Request.GetBody.
 func Do(client *http.Client, req *http.Request, source TokenSource) (*http.Response, error) {
 	if client == nil || req == nil || source == nil {
 		return nil, ErrTokenUnavailable
 	}
-	res, err := doOnce(client, req, source)
+	res, used, err := doOnce(client, req, source)
 	if err != nil || res.StatusCode != http.StatusForbidden {
 		return res, err
 	}
-	reloginer, ok := source.(interface{ Relogin(context.Context) error })
+	reloginer, ok := source.(interface {
+		Relogin(context.Context, string) error
+	})
 	if !ok {
 		return res, nil
 	}
@@ -351,24 +443,48 @@ func Do(client *http.Client, req *http.Request, source TokenSource) (*http.Respo
 		retry.Body = body
 	}
 	_ = res.Body.Close()
-	if err := reloginer.Relogin(req.Context()); err != nil {
-		return nil, ErrTokenUnavailable
+	if err := reloginer.Relogin(req.Context(), used); err != nil {
+		return nil, err
 	}
-	return doOnce(client, retry, source)
+	res, _, err = doOnce(client, retry, source)
+	return res, err
 }
 
-func doOnce(client *http.Client, req *http.Request, source TokenSource) (*http.Response, error) {
+// doOnce authenticates one request and reports the token it used, so a 403
+// retry can be keyed to that token. A token-source failure keeps the
+// caller's context error distinguishable next to the sentinel instead of
+// collapsing everything into it.
+func doOnce(client *http.Client, req *http.Request, source TokenSource) (*http.Response, string, error) {
 	token, err := source.Token(req.Context())
-	if err != nil || token == "" {
-		return nil, ErrTokenUnavailable
+	if err != nil {
+		if errors.Is(err, ErrTokenUnavailable) {
+			return nil, "", err
+		}
+		return nil, "", fmt.Errorf("%w: %w", ErrTokenUnavailable, err)
+	}
+	if token == "" {
+		return nil, "", ErrTokenUnavailable
 	}
 	req.Header.Set("X-Vault-Token", token)
-	return client.Do(req) //nolint:gosec // consumers validate and escape every OpenBao path
+	res, err := client.Do(req) //nolint:gosec // consumers validate and escape every OpenBao path
+	return res, token, err
 }
 
-// NewHTTPClient builds the common OpenBao client. When caFile is non-empty,
+// systemCertPool is the seam for the system root pool a client without
+// OPENBAO_CACERT falls back to. Production code never combines that pool
+// with a configured CA — the configured pool replaces the system roots —
+// but tests replace this getter so a client that wrongly merged the two is
+// observable: the server's CA can be made a "system" root that a fresh
+// OPENBAO_CACERT pool must still reject.
+var systemCertPool = x509.SystemCertPool
+
+// NewHTTPClient builds the common OpenBao client every OpenBao consumer
+// shares, the Kubernetes login client included. When caFile is non-empty,
 // RootCAs is a new pool containing only that file's PEM roots, never the
-// system pool. Redirects are refused so a token cannot cross origins.
+// system pool. Redirects are refused so a token cannot cross origins, and
+// the transport never uses HTTP(S)_PROXY: OpenBao credentials and responses
+// must not transit an environment proxy, so there is deliberately no
+// per-client special case around this builder.
 func NewHTTPClient(caFile string, timeout time.Duration) (*http.Client, error) {
 	if timeout <= 0 {
 		timeout = defaultTimeout
@@ -386,6 +502,7 @@ func NewHTTPClient(caFile string, timeout time.Duration) (*http.Client, error) {
 		tlsConfig.RootCAs = roots
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	transport.TLSClientConfig = tlsConfig
 	return &http.Client{
 		Transport: transport,
