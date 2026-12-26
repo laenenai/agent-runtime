@@ -45,30 +45,31 @@ The draft Architecture and API v1 decided one component per process and one bina
 3. **Two modes.**
    - **Mode 1 (standalone app host):** for apps without a backend. `apphost` is the app's issuer and serves its registry.
    - **Mode 2 (registry catalog for an app with its own server):** for Kin. Adoption and the boundary are Kin's decision. Kin keeps every visibility decision.
-4. **One virtual host per hosted app.** Each has its own origin, its own pinned mTLS client certificate, its own audiences and its own JWKS. None of these is shared across apps.
+4. **No Kin credentials.** `apphost` never holds, signs with or proxies Kin's keys or tokens. In mode 2 it is a catalog behind Kin's door and holds no Kin credential. A compromise of `apphost` is limited to the apps it hosts (C-1, §8.3).
+5. **One virtual host per hosted app.** Each has its own origin, its own pinned mTLS client certificate, its own audiences and its own JWKS. None of these is shared across apps.
    - This meets the same-origin rule and the duplicate-origin and duplicate-audience refusals (`internal/appauth/registry.go` around L707–724) with no further contract change.
    - A conformance test runs two hosted apps. It shows that app A's credentials and call tokens are refused on app B's host.
-5. **Signing keys** (R3) stay in OpenBao transit: ES256, one key per hosted app, never exported. A test shows that `apphost` cannot sign for app A with app B's key.
-6. **Storage: Postgres**, following CONVENTIONS.md (sqlc and goose).
+6. **Signing keys** (R3) stay in OpenBao transit: ES256, one key per hosted app, never exported. A test shows that `apphost` cannot sign for app A with app B's key.
+7. **Storage: Postgres**, following CONVENTIONS.md (sqlc and goose).
    - The database belongs to `apphost` alone: no schema is shared with the runtime or anything else.
    - Bundles are stored in object storage, in one SeaweedFS bucket per deployment.
    - Bundles reach the runtime only through `apphost`'s `SkillDelivery` bundle GET. `apphost` serves a bundle only after recomputing its skill hash v1 and matching it to the approved version. There are no presigned URLs to the runtime.
    - Every registry key includes the issuer. Skills are keyed by (issuer, qualified name) and versions by (issuer, qualified name, skill hash v1).
    - `spc_`/`idn_` ids are unique only per issuer (C-1, ISS-1).
    - Revoking an issuer affects only that app (ISS-2).
-7. **Admin API authentication** (R1).
+8. **Admin API authentication** (R1).
    - Publish, approve and stop live on a separate admin listener. It is never on the per-app public vhosts.
    - Each admin authenticates with a pinned client certificate, the same pattern as the operator API (ops.v1, S-2).
    - Admin rights are keyed by issuer: an approver for app A cannot approve or stop for app B. A test proves the refusal.
    - Publishing requires a bundle signature by an enrolled publisher key of that issuer. Unsigned bundles, unknown keys and another issuer's keys are refused.
-8. **No NATS, no Restate.** `apphost` talks to the runtime only over the contract. It has its own OpenBao policy and its own database.
-9. **Phases.**
+9. **No NATS, no Restate.** `apphost` talks to the runtime only over the contract. It has its own OpenBao policy and its own database.
+10. **Phases.**
    - **R1:** this ADR, the skeleton (settings, health, Postgres), and the registry: publish, approve and stop, the full `SkillDelivery` server and bundle GET. Conformance-tested against the contract and the skill hash v1 fixtures.
    - **R2:** the runtime's per-issuer `SkillDelivery` client. The agent-runtime lead builds it.
    - **R3:** issuer identity, device enrolment and the relay. It gets its own design review first, covering enrolment, streaming `WatchRun`, `mjti` bookkeeping and per-device rate limits.
    - **R4:** the mode-2 catalog API. This is Kin's call.
-10. **Logging.** Bundle names, publisher keys, search queries, tokens, URLs and user content are content: they are never logged, never put in errors and never put in telemetry attributes.
-11. **Who builds.** The hdm lead's workers build R1 and R3 on a branch in this repository. The agent-runtime lead reviews them and gates the merge with a fresh-reviewer pass, mutation checks and `mise run check`.
+11. **Logging.** Bundle names, publisher keys, search queries, tokens, URLs and user content are content: they are never logged, never put in errors and never put in telemetry attributes.
+12. **Who builds.** The hdm lead's workers build R1 and R3 on a branch in this repository. The agent-runtime lead reviews them and gates the merge with a fresh-reviewer pass, mutation checks and `mise run check`.
 
 ## Alternatives considered
 
