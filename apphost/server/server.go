@@ -16,6 +16,13 @@ import (
 	"github.com/laenenai/agent-runtime/apphost/health"
 )
 
+const (
+	healthReadHeaderTimeout = 5 * time.Second
+	healthReadTimeout       = 10 * time.Second
+	healthWriteTimeout      = 10 * time.Second
+	healthIdleTimeout       = 30 * time.Second
+)
+
 // Run loads configuration, starts the health listener and blocks until ctx is
 // cancelled or the listener fails. Shutdown is bounded to five seconds.
 func Run(ctx context.Context, settings *config.Settings, logger *slog.Logger) error {
@@ -46,10 +53,7 @@ func Run(ctx context.Context, settings *config.Settings, logger *slog.Logger) er
 		return fmt.Errorf("apphost/server: start health listener: %w", err)
 	}
 	defer func() { _ = listener.Close() }()
-	httpServer := &http.Server{
-		Handler:           health.Handler(func(context.Context) error { return nil }),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	httpServer := newHealthServer()
 	serveErrors := make(chan error, 1)
 	go func() { serveErrors <- httpServer.Serve(listener) }()
 
@@ -75,6 +79,16 @@ func Run(ctx context.Context, settings *config.Settings, logger *slog.Logger) er
 			return fmt.Errorf("apphost/server: stop health: %w", serveErr)
 		}
 		return nil
+	}
+}
+
+func newHealthServer() *http.Server {
+	return &http.Server{
+		Handler:           health.Handler(func(context.Context) error { return nil }),
+		ReadHeaderTimeout: healthReadHeaderTimeout,
+		ReadTimeout:       healthReadTimeout,
+		WriteTimeout:      healthWriteTimeout,
+		IdleTimeout:       healthIdleTimeout,
 	}
 }
 

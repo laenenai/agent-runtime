@@ -1,4 +1,5 @@
-// Package health serves apphost's loopback liveness and readiness endpoints.
+// Package health serves apphost's health endpoints on its health listen address,
+// which is loopback by default.
 package health
 
 import (

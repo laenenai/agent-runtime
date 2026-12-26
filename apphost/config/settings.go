@@ -53,7 +53,7 @@ func Bind(flags *pflag.FlagSet) *Settings {
 	settings.HealthListen = envOrDefault("APPHOST_HEALTH_LISTEN", "127.0.0.1:9090")
 	flags.StringVar(&settings.Listen, "listen", settings.Listen, "app listen address")
 	flags.StringVar(&settings.AdminListen, "admin-listen", settings.AdminListen, "admin listen address")
-	flags.StringVar(&settings.HealthListen, "health-listen", settings.HealthListen, "loopback health listen address")
+	flags.StringVar(&settings.HealthListen, "health-listen", settings.HealthListen, "health listen address (loopback by default)")
 
 	settings.AdminTLSCertFile = envOrDefault("APPHOST_ADMIN_TLS_CERT_FILE", "")
 	settings.AdminTLSKeyFile = envOrDefault("APPHOST_ADMIN_TLS_KEY_FILE", "")
