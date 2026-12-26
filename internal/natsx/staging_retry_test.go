@@ -19,14 +19,13 @@ import (
 )
 
 // stagingFaultJS lets tests fail one verified copy before it commits
-// (putBeforeErr, at the stored-count verification), fail one retire step
-// after the copy committed (putErr, at the replaced version's chunk purge —
-// the lost-acknowledgement class: the new object is durable but its writer
-// reports an error), and fail one object delete.
+// (putBeforeErr, at the stored-count verification) and fail one object
+// delete. The lost-acknowledgement class — a copy whose commit is durable
+// while its writer cannot see the reply — is injected on the commit itself
+// through ArmVerifiedCommitAckLoss.
 type stagingFaultJS struct {
 	jetstream.JetStream
 	store        *stagingFaultStore
-	putErr       bool
 	putBeforeErr bool
 }
 
@@ -73,17 +72,6 @@ func (s *stagingFaultStream) Info(ctx context.Context, opts ...jetstream.StreamI
 		return nil, errors.New("injected unapplied copy failure")
 	}
 	return s.Stream.Info(ctx, opts...)
-}
-
-// Purge is the retire step of a committed copy: failing it reports an error
-// after the new object is already durable, the class a lost Put
-// acknowledgement produced before the verified writer.
-func (s *stagingFaultStream) Purge(ctx context.Context, opts ...jetstream.StreamPurgeOpt) error {
-	if s.owner.putErr {
-		s.owner.putErr = false
-		return errors.New("injected post-commit retire failure")
-	}
-	return s.Stream.Purge(ctx, opts...)
 }
 
 func (s *stagingFaultStore) Delete(ctx context.Context, name string) error {
@@ -168,9 +156,11 @@ func TestFinalizeStagedRetriesCommittedFenceCleanup(t *testing.T) {
 }
 
 // TestFinalizeStagedReconcilesLostPutAck: a copy that is already durable
-// while its writer reports an error — now the retire step failing after the
-// verified copy committed — must not fail the finalize: the redelivery
-// recognizes the current object and completes the cleanup instead.
+// while its writer cannot prove it — the verified copy's commit itself
+// losing its acknowledgement — must not destroy the committed object nor
+// fail the finalize. The writer resolves the commit against the stream and
+// retires the replaced version; the redelivery would find the object
+// already current.
 func TestFinalizeStagedReconcilesLostPutAck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -201,9 +191,11 @@ func TestFinalizeStagedReconcilesLostPutAck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The overwrite's copy commits; its retire step then fails, so the
-	// finalize reports an error while the new object is already visible.
-	faults.putErr = true
+	// The overwrite's commit loses its own acknowledgement: the server
+	// commits the meta but its writer cannot prove it. Purging on that
+	// failure alone would destroy the committed object's only chunks — the
+	// finalize must reconcile the applied copy instead.
+	natsx.ArmVerifiedCommitAckLoss(t)
 	if err := core.FinalizeStaged(ctx, tk, "th1", "claim2", second.Staged); err != nil {
 		t.Fatalf("the errored overwrite lost the applied copy: %v", err)
 	}
