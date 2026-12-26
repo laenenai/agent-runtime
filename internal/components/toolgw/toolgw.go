@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/serve"
@@ -23,16 +25,18 @@ import (
 
 // Config is one toolgw component's configuration.
 type Config struct {
-	Addr            string
-	JWKSURL         string
-	NATS            natsx.Options
-	KeysNATS        natsx.Options
-	Production      bool
-	AllowLocal      bool
-	StaleAfter      time.Duration
-	MaxRequestBytes int64
-	OpenBaoAddress  string
-	OpenBaoToken    string
+	Addr               string
+	JWKSURL            string
+	NATS               natsx.Options
+	KeysNATS           natsx.Options
+	Production         bool
+	AllowLocal         bool
+	StaleAfter         time.Duration
+	MaxRequestBytes    int64
+	OpenBaoAddress     string
+	OpenBaoToken       string
+	OpenBaoTokenSource baoauth.TokenSource
+	OpenBaoMount       string
 }
 
 // Component is the toolgw serve component.
@@ -165,16 +169,37 @@ func (c *Component) Start(ctx context.Context, deps *serve.Shared) (serve.Runnin
 		cancel()
 		return nil, fmt.Errorf("toolgw: controls watcher: %w", err)
 	}
+	baoCfg := baoauth.ConfigFromEnv()
+	if c.cfg.OpenBaoAddress != "" {
+		baoCfg.Address = c.cfg.OpenBaoAddress
+	}
+	if c.cfg.OpenBaoToken != "" {
+		baoCfg.Token = c.cfg.OpenBaoToken
+	}
+	baoTokens := c.cfg.OpenBaoTokenSource
+	if baoTokens == nil && (baoCfg.Address != "" || baoCfg.Token != "" || baoCfg.Auth != "") {
+		baoTokens, err = baoauth.NewTokenSource(baoCfg)
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("toolgw: OpenBao auth: %w", err)
+		}
+	}
+	baoMount := c.cfg.OpenBaoMount
+	if baoMount == "" {
+		baoMount = os.Getenv("OPENBAO_TOOLGW_MOUNT")
+	}
 	gw, err := toolgw.New(compCtx, js, toolgw.Config{
-		JWKSURL:         c.cfg.JWKSURL,
-		Registry:        registry,
-		Controls:        watcher,
-		AllowLocal:      c.cfg.AllowLocal,
-		StaleAfter:      c.cfg.StaleAfter,
-		MaxRequestBytes: c.cfg.MaxRequestBytes,
-		Production:      c.cfg.Production,
-		OpenBaoAddress:  c.cfg.OpenBaoAddress,
-		OpenBaoToken:    c.cfg.OpenBaoToken,
+		JWKSURL:            c.cfg.JWKSURL,
+		Registry:           registry,
+		Controls:           watcher,
+		AllowLocal:         c.cfg.AllowLocal,
+		StaleAfter:         c.cfg.StaleAfter,
+		MaxRequestBytes:    c.cfg.MaxRequestBytes,
+		Production:         c.cfg.Production,
+		OpenBaoAddress:     baoCfg.Address,
+		OpenBaoToken:       baoCfg.Token,
+		OpenBaoTokenSource: baoTokens,
+		OpenBaoMount:       baoMount,
 	})
 	if err != nil {
 		cancel()

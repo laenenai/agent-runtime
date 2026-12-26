@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
 )
 
@@ -148,11 +149,21 @@ func readPrivateKeyFile(path string) (ed25519.PrivateKey, error) {
 // readBao reads one OpenBao KV v2 secret's data into out. The address and
 // token come from BAO_ADDR/BAO_TOKEN, falling back to the OPENBAO_* names.
 func readBao(ctx context.Context, path string, out any) error {
-	addr := firstEnv("BAO_ADDR", "OPENBAO_ADDR")
-	token := firstEnv("BAO_TOKEN", "OPENBAO_TOKEN")
-	if addr == "" || token == "" {
-		return errors.New("callerauth: an OpenBao path requires BAO_ADDR and BAO_TOKEN")
+	baoCfg := baoauth.ConfigFromEnv()
+	baoCfg.Address = firstEnv("BAO_ADDR", "OPENBAO_ADDR")
+	baoCfg.Token = firstEnv("BAO_TOKEN", "OPENBAO_TOKEN")
+	if baoCfg.Address == "" {
+		return errors.New("callerauth: an OpenBao path requires BAO_ADDR and OpenBao auth")
 	}
+	tokens, err := baoauth.NewTokenSource(baoCfg)
+	if err != nil {
+		return fmt.Errorf("callerauth: OpenBao auth: %w", err)
+	}
+	client, err := baoauth.NewHTTPClient(baoCfg.CACert, baoTimeout)
+	if err != nil {
+		return fmt.Errorf("callerauth: OpenBao HTTP client: %w", err)
+	}
+	addr := baoCfg.Address
 	base, err := url.Parse(addr)
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") {
 		return errors.New("callerauth: BAO_ADDR must be an http or https URL")
@@ -165,12 +176,7 @@ func readBao(ctx context.Context, path string, out any) error {
 	if err != nil {
 		return fmt.Errorf("callerauth: bao request: %w", err)
 	}
-	req.Header.Set("X-Vault-Token", token)
-	client := &http.Client{
-		Timeout:       baoTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	res, err := client.Do(req) //nolint:gosec // the URL is BAO_ADDR, operator configuration
+	res, err := baoauth.Do(client, req, tokens) //nolint:gosec // the URL is BAO_ADDR, operator configuration
 	if err != nil {
 		return fmt.Errorf("callerauth: bao fetch: %w", err)
 	}

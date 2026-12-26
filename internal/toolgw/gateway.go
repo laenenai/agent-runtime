@@ -17,6 +17,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/laenenai/agent-runtime/internal/appauth"
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 	"github.com/laenenai/agent-runtime/internal/toolauth"
@@ -52,10 +53,13 @@ type Config struct {
 	StaleAfter time.Duration
 	// Production drops provider records marked dev: true on read.
 	Production bool
-	// OpenBaoAddress and OpenBaoToken are the toolgw role's OpenBao identity
-	// for reading provider secrets under toolgw/providers/*.
-	OpenBaoAddress string
-	OpenBaoToken   string
+	// OpenBaoAddress, OpenBaoTokenSource and OpenBaoMount configure reads under
+	// the toolgw/providers/* logical prefix. OpenBaoToken remains the static
+	// compatibility form.
+	OpenBaoAddress     string
+	OpenBaoToken       string
+	OpenBaoTokenSource baoauth.TokenSource
+	OpenBaoMount       string
 	// Now returns the current time. Tests inject a clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -87,7 +91,9 @@ func New(ctx context.Context, js jetstream.JetStream, cfg Config) (*Gateway, err
 	if now == nil {
 		now = time.Now
 	}
-	secrets, err := newSecretCache(cfg.OpenBaoAddress, cfg.OpenBaoToken, nil, now)
+	secrets, err := newSecretCache(secretCacheConfig{
+		Address: cfg.OpenBaoAddress, Token: cfg.OpenBaoToken, TokenSource: cfg.OpenBaoTokenSource, Mount: cfg.OpenBaoMount,
+	}, now)
 	if err != nil {
 		return nil, err
 	}

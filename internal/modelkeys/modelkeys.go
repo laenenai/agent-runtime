@@ -17,10 +17,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
 )
@@ -49,7 +51,10 @@ var ErrKeyUnavailable = errors.New("modelkeys: secret unavailable")
 type Config struct {
 	Address         string
 	Token           string
+	TokenSource     baoauth.TokenSource
 	HTTPClient      *http.Client
+	ModelKeysMount  string
+	RuntimeMount    string
 	Now             func() time.Time
 	RefreshInterval time.Duration
 	MaxAge          time.Duration
@@ -58,12 +63,14 @@ type Config struct {
 // Resolver reads and caches the model-key and tenancy-tag secrets. It is safe
 // for concurrent use.
 type Resolver struct {
-	address string
-	token   string
-	client  *http.Client
-	now     func() time.Time
-	refresh time.Duration
-	maxAge  time.Duration
+	address        string
+	tokens         baoauth.TokenSource
+	client         *http.Client
+	modelKeysMount string
+	runtimeMount   string
+	now            func() time.Time
+	refresh        time.Duration
+	maxAge         time.Duration
 
 	mu    sync.Mutex
 	cache map[string]cachedSecret
@@ -77,19 +84,35 @@ type cachedSecret struct {
 	derived map[string][]byte
 }
 
-// New builds a resolver. Address must be an http or https URL; token is the
-// runtime's own OpenBao token.
+// New builds a resolver. Address must be an http or https URL. TokenSource is
+// the runtime's own OpenBao identity; Token remains the static-token shorthand.
 func New(cfg Config) (*Resolver, error) {
 	u, err := url.Parse(strings.TrimSpace(cfg.Address))
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, errors.New("modelkeys: OpenBao address must be an http or https URL")
 	}
-	if strings.TrimSpace(cfg.Token) == "" {
-		return nil, errors.New("modelkeys: OpenBao token is required")
+	tokens := cfg.TokenSource
+	if tokens == nil {
+		if strings.TrimSpace(cfg.Token) == "" {
+			return nil, errors.New("modelkeys: OpenBao token is required")
+		}
+		tokens = baoauth.StaticToken(cfg.Token)
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: requestTimeout}
+		var err error
+		client, err = baoauth.NewHTTPClient(os.Getenv("OPENBAO_CACERT"), requestTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("modelkeys: OpenBao HTTP client: %w", err)
+		}
+	}
+	modelKeysMount, err := mountOrDefault(cfg.ModelKeysMount, mountModelKeys)
+	if err != nil {
+		return nil, fmt.Errorf("modelkeys: OPENBAO_MODEL_KEYS_MOUNT: %w", err)
+	}
+	runtimeMount, err := mountOrDefault(cfg.RuntimeMount, mountRuntime)
+	if err != nil {
+		return nil, fmt.Errorf("modelkeys: OPENBAO_RUNTIME_MOUNT: %w", err)
 	}
 	now := cfg.Now
 	if now == nil {
@@ -104,14 +127,23 @@ func New(cfg Config) (*Resolver, error) {
 		maxAge = DefaultMaxAge
 	}
 	return &Resolver{
-		address: strings.TrimRight(u.String(), "/"),
-		token:   cfg.Token,
-		client:  client,
-		now:     now,
-		refresh: refresh,
-		maxAge:  maxAge,
-		cache:   make(map[string]cachedSecret),
+		address:        strings.TrimRight(u.String(), "/"),
+		tokens:         tokens,
+		client:         client,
+		modelKeysMount: modelKeysMount,
+		runtimeMount:   runtimeMount,
+		now:            now,
+		refresh:        refresh,
+		maxAge:         maxAge,
+		cache:          make(map[string]cachedSecret),
 	}, nil
+}
+
+func mountOrDefault(configured, fallback string) (string, error) {
+	if strings.TrimSpace(configured) == "" {
+		configured = fallback
+	}
+	return baoauth.EscapeMount(configured)
 }
 
 // ModelKey reads the model key named by a litellm_key_ref (model-keys/<name>).
@@ -120,7 +152,7 @@ func (r *Resolver) ModelKey(ctx context.Context, ref string) (string, error) {
 	if !ok || name == "" || strings.ContainsAny(name, "/\\.\x00") || name == "." || name == ".." {
 		return "", fmt.Errorf("%w: invalid model key reference", ErrKeyUnavailable)
 	}
-	value, _, err := r.secret(ctx, mountModelKeys+"/"+name, mountModelKeys, name)
+	value, _, err := r.secret(ctx, mountModelKeys+"/"+name, r.modelKeysMount, name)
 	if err != nil {
 		return "", err
 	}
@@ -165,15 +197,14 @@ func (r *Resolver) readKV(ctx context.Context, mount, path string) (string, int,
 	for i := range segments {
 		segments[i] = url.PathEscape(segments[i])
 	}
-	endpoint := r.address + "/v1/" + url.PathEscape(mount) + "/data/" + strings.Join(segments, "/")
+	endpoint := r.address + "/v1/" + mount + "/data/" + strings.Join(segments, "/")
 	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", 0, errors.New("request build failed")
 	}
-	req.Header.Set("X-Vault-Token", r.token)
-	res, err := r.client.Do(req)
+	res, err := baoauth.Do(r.client, req, r.tokens)
 	if err != nil {
 		// The transport error may carry the URL; keep only a fixed message.
 		return "", 0, errors.New("request failed")
@@ -212,7 +243,7 @@ func (r *Resolver) TenancyTag(ctx context.Context, app telemetry.AppName, tk ten
 	if app.IsZero() || tk.IsZero() {
 		return "", fmt.Errorf("%w: app and tenancy are required", ErrKeyUnavailable)
 	}
-	secret, version, err := r.secret(ctx, mountRuntime+"/"+pathTenancyTag, mountRuntime, pathTenancyTag)
+	secret, version, err := r.secret(ctx, mountRuntime+"/"+pathTenancyTag, r.runtimeMount, pathTenancyTag)
 	if err != nil {
 		return "", err
 	}

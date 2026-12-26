@@ -16,11 +16,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 )
 
 // ErrCredentialUnavailable is returned when a provider's upstream credential
@@ -47,7 +50,8 @@ const (
 // interval. A failed refresh fails closed rather than serving a stale secret.
 type secretCache struct {
 	address string
-	token   string
+	tokens  baoauth.TokenSource
+	mount   string
 	client  *http.Client
 	now     func() time.Time
 	refresh time.Duration
@@ -61,19 +65,34 @@ type cachedSecret struct {
 	lastOK time.Time
 }
 
-// newSecretCache configures the toolgw role's OpenBao reader. Both address and
-// token empty means provider secrets are unavailable (fail closed on use); one
-// without the other is a configuration error.
-func newSecretCache(address, token string, client *http.Client, now func() time.Time) (*secretCache, error) {
-	address = strings.TrimSpace(address)
-	token = strings.TrimSpace(token)
-	if address == "" && token == "" {
+type secretCacheConfig struct {
+	Address     string
+	Token       string
+	TokenSource baoauth.TokenSource
+	Mount       string
+	Client      *http.Client
+}
+
+// newSecretCache configures the toolgw role's OpenBao reader. A completely
+// empty configuration leaves provider secrets unavailable; a partial one is a
+// configuration error rather than an unauthenticated client.
+func newSecretCache(cfg secretCacheConfig, now func() time.Time) (*secretCache, error) {
+	cfg.Address = strings.TrimSpace(cfg.Address)
+	cfg.Token = strings.TrimSpace(cfg.Token)
+	if cfg.Address == "" && cfg.Token == "" && cfg.TokenSource == nil {
 		return nil, nil
 	}
-	if address == "" || token == "" {
-		return nil, errors.New("toolgw: OpenBao address and token are both required for provider secrets")
+	if cfg.Address == "" {
+		return nil, errors.New("toolgw: OpenBao address and auth are both required for provider secrets")
 	}
-	u, err := url.Parse(address)
+	tokens := cfg.TokenSource
+	if tokens == nil {
+		if cfg.Token == "" {
+			return nil, errors.New("toolgw: OpenBao address and auth are both required for provider secrets")
+		}
+		tokens = baoauth.StaticToken(cfg.Token)
+	}
+	u, err := url.Parse(cfg.Address)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") ||
 		u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return nil, errors.New("toolgw: OpenBao address must be an http or https URL without userinfo, path, query or fragment")
@@ -81,20 +100,26 @@ func newSecretCache(address, token string, client *http.Client, now func() time.
 	if now == nil {
 		now = time.Now
 	}
+	client := cfg.Client
 	if client == nil {
-		client = &http.Client{
-			Timeout: openBaoTimeout,
-			Transport: &http.Transport{
-				Proxy: nil,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+		var err error
+		client, err = baoauth.NewHTTPClient(os.Getenv("OPENBAO_CACERT"), openBaoTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("toolgw: OpenBao HTTP client: %w", err)
 		}
+	}
+	mount := cfg.Mount
+	if strings.TrimSpace(mount) == "" {
+		mount = openBaoMount
+	}
+	mount, err = baoauth.EscapeMount(mount)
+	if err != nil {
+		return nil, fmt.Errorf("toolgw: OPENBAO_TOOLGW_MOUNT: %w", err)
 	}
 	return &secretCache{
 		address: strings.TrimRight(u.String(), "/"),
-		token:   token,
+		tokens:  tokens,
+		mount:   mount,
 		client:  client,
 		now:     now,
 		refresh: secretRefreshInterval,
@@ -145,16 +170,15 @@ func (c *secretCache) readKV(ctx context.Context, path, field string) (string, e
 	for i := range segments {
 		segments[i] = url.PathEscape(segments[i])
 	}
-	endpoint := c.address + "/v1/" + url.PathEscape(openBaoMount) + "/data/" + strings.Join(segments, "/")
+	endpoint := c.address + "/v1/" + c.mount + "/data/" + strings.Join(segments, "/")
 	reqCtx, cancel := context.WithTimeout(ctx, openBaoTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return "", errors.New("request build failed")
 	}
-	req.Header.Set("X-Vault-Token", c.token)
 	req.Header.Set("Accept", "application/json")
-	res, err := c.client.Do(req)
+	res, err := baoauth.Do(c.client, req, c.tokens)
 	if err != nil {
 		return "", errors.New("request failed")
 	}

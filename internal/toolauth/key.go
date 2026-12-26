@@ -14,6 +14,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 )
 
 // Environment variables the runtime reads for its signing keys. The file form
@@ -134,11 +136,21 @@ type baoSecret struct {
 // and token come from BAO_ADDR/BAO_TOKEN, falling back to the OPENBAO_* names.
 // A production policy may allow the runtime to read this one path only.
 func loadSignerFromBao(ctx context.Context, path string) (*Signer, error) {
-	addr := firstEnv("BAO_ADDR", "OPENBAO_ADDR")
-	token := firstEnv("BAO_TOKEN", "OPENBAO_TOKEN")
-	if addr == "" || token == "" {
-		return nil, errors.New("toolauth: " + EnvBaoPath + " requires BAO_ADDR and BAO_TOKEN")
+	baoCfg := baoauth.ConfigFromEnv()
+	baoCfg.Address = firstEnv("BAO_ADDR", "OPENBAO_ADDR")
+	baoCfg.Token = firstEnv("BAO_TOKEN", "OPENBAO_TOKEN")
+	if baoCfg.Address == "" {
+		return nil, errors.New("toolauth: " + EnvBaoPath + " requires BAO_ADDR and OpenBao auth")
 	}
+	tokens, err := baoauth.NewTokenSource(baoCfg)
+	if err != nil {
+		return nil, fmt.Errorf("toolauth: OpenBao auth: %w", err)
+	}
+	client, err := baoauth.NewHTTPClient(baoCfg.CACert, baoTimeout)
+	if err != nil {
+		return nil, fmt.Errorf("toolauth: OpenBao HTTP client: %w", err)
+	}
+	addr := baoCfg.Address
 	base, err := url.Parse(addr)
 	if err != nil || (base.Scheme != "http" && base.Scheme != "https") {
 		return nil, errors.New("toolauth: BAO_ADDR must be an http or https URL")
@@ -152,15 +164,8 @@ func loadSignerFromBao(ctx context.Context, path string) (*Signer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("toolauth: bao request: %w", err)
 	}
-	req.Header.Set("X-Vault-Token", token)
-	client := &http.Client{
-		Timeout: baoTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	//nolint:gosec // the URL is BAO_ADDR, operator configuration
-	res, err := client.Do(req)
+	res, err := baoauth.Do(client, req, tokens)
 	if err != nil {
 		return nil, fmt.Errorf("toolauth: bao fetch: %w", err)
 	}

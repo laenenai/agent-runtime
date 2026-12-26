@@ -91,6 +91,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -98,6 +99,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 	"github.com/laenenai/agent-runtime/internal/keyring/internal/domain"
 	"github.com/laenenai/agent-runtime/internal/keyring/keymanager"
 )
@@ -151,6 +153,10 @@ type Config struct {
 	// the configuration — the obvious way for it to escape — does not leak
 	// it.
 	Token string
+
+	// TokenSource, when set, supplies tokens dynamically and takes precedence
+	// over Token. Its value is never rendered in the redacted Config methods.
+	TokenSource baoauth.TokenSource
 
 	// MountPath is the path the transit engine is mounted at, without
 	// leading or trailing slashes. Empty means DefaultMountPath. A nested
@@ -269,8 +275,8 @@ type KeyManager struct {
 	base string
 	// mount is the mount path, each segment escaped for use in a URL.
 	mount string
-	// token is the X-Vault-Token header value.
-	token string
+	// tokens supplies the X-Vault-Token header value.
+	tokens baoauth.TokenSource
 	// client performs every request.
 	client *http.Client
 	// retry bounds transient retries.
@@ -285,8 +291,6 @@ type KeyManager struct {
 	// by a value copy.
 	closed    *atomic.Bool
 	closeOnce *sync.Once
-	// tokenMu protects token against Close while a request is being built.
-	tokenMu *sync.RWMutex
 }
 
 func (k *KeyManager) lockFor(id domain.KEKID) *sync.RWMutex {
@@ -336,8 +340,12 @@ func Open(ctx context.Context, cfg Config) (*KeyManager, error) {
 	if parsed.Scheme == "http" && !cfg.AllowInsecureHTTP && !isLoopbackHost(parsed.Hostname()) {
 		return nil, fmt.Errorf("%w: Address %q is plain http to a non-loopback host; set AllowInsecureHTTP only for a trusted network", domain.ErrInvalidConfig, cfg.Address)
 	}
-	if cfg.Token == "" {
-		return nil, fmt.Errorf("%w: Token is required", domain.ErrInvalidConfig)
+	tokens := cfg.TokenSource
+	if tokens == nil && cfg.Token != "" {
+		tokens = baoauth.StaticToken(cfg.Token)
+	}
+	if tokens == nil {
+		return nil, fmt.Errorf("%w: Token or TokenSource is required", domain.ErrInvalidConfig)
 	}
 	mount, err := mountPath(cfg.MountPath)
 	if err != nil {
@@ -346,7 +354,10 @@ func Open(ctx context.Context, cfg Config) (*KeyManager, error) {
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: DefaultTimeout}
+		client, err = baoauth.NewHTTPClient(os.Getenv("OPENBAO_CACERT"), DefaultTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("%w: OpenBao HTTP client: %w", domain.ErrInvalidConfig, err)
+		}
 	}
 	// Clone the caller's client so the redirect policy is enforced without
 	// mutating a value the caller may use elsewhere. A redirect on a key
@@ -360,14 +371,13 @@ func Open(ctx context.Context, cfg Config) (*KeyManager, error) {
 	return &KeyManager{
 		base:      strings.TrimSuffix(parsed.String(), "/"),
 		mount:     mount,
-		token:     cfg.Token,
+		tokens:    tokens,
 		client:    client,
 		retry:     cfg.Retry.normalized(),
 		locks:     &sync.Map{},
 		logger:    cfg.Logger,
 		closed:    &atomic.Bool{},
 		closeOnce: &sync.Once{},
-		tokenMu:   &sync.RWMutex{},
 	}, nil
 }
 
@@ -427,15 +437,15 @@ func (k *KeyManager) ListKEKVersions(ctx context.Context, kekID domain.KEKID) ([
 	return versions, nil
 }
 
-// Close releases the token and idle HTTP connections. It is idempotent.
-// Operations that start after Close return domain.ErrClosed; Close must not
-// race an in-flight operation.
+// Close prevents further operations and closes idle HTTP connections. It is
+// idempotent. Operations that start after Close return domain.ErrClosed; Close
+// must not race an in-flight operation.
 func (k *KeyManager) Close() error {
 	k.closeOnce.Do(func() {
 		k.closed.Store(true)
-		k.tokenMu.Lock()
-		k.token = ""
-		k.tokenMu.Unlock()
+		if closer, ok := k.tokens.(interface{ Close() error }); ok {
+			_ = closer.Close()
+		}
 		k.client.CloseIdleConnections()
 		if k.logger != nil {
 			k.logger.Info("keyring: OpenBao transit key manager closed")
@@ -1098,19 +1108,11 @@ func (k *KeyManager) callOnce(ctx context.Context, method, path string, encoded 
 	if err != nil {
 		return nil, fmt.Errorf("keyring/openbaotransit: build a %s request: %w", method, err)
 	}
-	k.tokenMu.RLock()
-	if k.closed != nil && k.closed.Load() {
-		k.tokenMu.RUnlock()
-		return nil, domain.ErrClosed
-	}
-	token := k.token
-	k.tokenMu.RUnlock()
-	req.Header.Set("X-Vault-Token", token)
 	if encoded != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := k.client.Do(req)
+	resp, err := baoauth.Do(k.client, req, k.tokens)
 	if err != nil {
 		// A *url.Error wraps the context's error, so errors.Is sees a
 		// cancellation or a deadline through this.
@@ -1346,20 +1348,11 @@ func mountPath(configured string) (string, error) {
 	if trimmed == "" {
 		trimmed = DefaultMountPath
 	}
-	segments := strings.Split(trimmed, "/")
-	escaped := make([]string, 0, len(segments))
-	for _, segment := range segments {
-		if segment == "" || segment == "." || segment == ".." {
-			return "", fmt.Errorf("%w: MountPath %q is not a usable mount path", domain.ErrInvalidConfig, configured)
-		}
-		for _, r := range segment {
-			if r < 0x20 || r == 0x7F {
-				return "", fmt.Errorf("%w: MountPath %q contains a control character", domain.ErrInvalidConfig, configured)
-			}
-		}
-		escaped = append(escaped, url.PathEscape(segment))
+	escaped, err := baoauth.EscapeMount(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: MountPath %q is not a usable mount path", domain.ErrInvalidConfig, configured)
 	}
-	return strings.Join(escaped, "/"), nil
+	return escaped, nil
 }
 
 // ciphertextVersion reads the key version out of a transit ciphertext

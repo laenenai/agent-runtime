@@ -89,23 +89,38 @@ type TokenSource interface {
 	Token(ctx context.Context) (string, error)
 }
 
-type staticTokenSource struct{ token *string }
+type staticTokenSource struct {
+	mu     sync.RWMutex
+	token  *string
+	closed bool
+}
 
 // StaticToken adapts an existing static token to TokenSource. Validation stays
 // with the consuming constructor, preserving its original configuration rules.
 func StaticToken(token string) TokenSource {
-	copy := token
-	return &staticTokenSource{token: &copy}
+	value := token
+	return &staticTokenSource{token: &value}
 }
 
 func (s *staticTokenSource) Token(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if s.token == nil || *s.token == "" {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.token == nil || *s.token == "" {
 		return "", ErrTokenUnavailable
 	}
 	return *s.token, nil
+}
+
+// Close releases the static token and prevents further use. It is idempotent.
+func (s *staticTokenSource) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.token = nil
+	return nil
 }
 
 // NewTokenSource selects static-token or Kubernetes authentication.
@@ -174,21 +189,41 @@ type kubernetesTokenSource struct {
 	token     *string
 	refreshAt time.Time
 	expiresAt time.Time
+	closed    bool
 }
 
 func (s *kubernetesTokenSource) Token(ctx context.Context) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
+	if s.closed {
+		return "", ErrTokenUnavailable
+	}
 	if s.token != nil && *s.token != "" && now.Before(s.refreshAt) && now.Before(s.expiresAt) {
 		return *s.token, nil
 	}
 	return s.loginLocked(ctx)
 }
 
+// Close releases the current client token and idle login connections. The
+// owning OpenBao adapter prevents later operations through its own closed flag.
+func (s *kubernetesTokenSource) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.token = nil
+	s.refreshAt = time.Time{}
+	s.expiresAt = time.Time{}
+	s.client.CloseIdleConnections()
+	return nil
+}
+
 func (s *kubernetesTokenSource) Relogin(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return ErrTokenUnavailable
+	}
 	s.token = nil
 	s.refreshAt = time.Time{}
 	s.expiresAt = time.Time{}
@@ -222,14 +257,14 @@ func (s *kubernetesTokenSource) login(ctx context.Context) (string, time.Time, e
 	defer clear(payload)
 	reqCtx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost,
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, //nolint:gosec // validated operator-configured OpenBao endpoint
 		s.address+"/v1/auth/"+s.mount+"/login", bytes.NewReader(payload))
 	if err != nil {
 		return s.loginFailed()
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	res, err := s.client.Do(req)
+	res, err := s.client.Do(req) //nolint:gosec // validated OpenBao login URL
 	if err != nil {
 		return s.loginFailed()
 	}
@@ -278,7 +313,7 @@ func refreshDelay(lease time.Duration) time.Duration {
 	base := 2 * lease / 3
 	spread := lease / 20
 	if spread > 0 {
-		base += time.Duration(rand.Int64N(int64(spread)*2+1)) - spread
+		base += time.Duration(rand.Int64N(int64(spread)*2+1)) - spread //nolint:gosec // jitter is not security-sensitive
 	}
 	if base <= 0 {
 		base = time.Nanosecond
@@ -328,7 +363,7 @@ func doOnce(client *http.Client, req *http.Request, source TokenSource) (*http.R
 		return nil, ErrTokenUnavailable
 	}
 	req.Header.Set("X-Vault-Token", token)
-	return client.Do(req)
+	return client.Do(req) //nolint:gosec // consumers validate and escape every OpenBao path
 }
 
 // NewHTTPClient builds the common OpenBao client. When caFile is non-empty,

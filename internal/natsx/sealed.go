@@ -18,6 +18,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 	"github.com/laenenai/agent-runtime/internal/keyring"
 	"github.com/laenenai/agent-runtime/internal/keyring/keymanager/openbaotransit"
 	"github.com/laenenai/agent-runtime/internal/seal"
@@ -947,20 +948,23 @@ func CheckWorkspaceTTL(ttl, maxLifetime time.Duration) error {
 
 // KeyManagerFromEnv opens the key manager the core processes use to wrap and
 // unwrap workspace DEKs: OpenBao transit in development and production alike.
-// OPENBAO_ADDR and OPENBAO_TOKEN are required; a core with no key manager can
-// neither read nor write the workspace, so failing at startup is the only
-// answer that is not an outage later. The token never appears in an error, a
-// log line or the returned value.
+// OPENBAO_ADDR and the selected auth method are required; a core with no key
+// manager can neither read nor write the workspace, so failing at startup is
+// the only answer that is not an outage later. Credentials never appear in an
+// error, a log line or the returned value.
 func KeyManagerFromEnv(ctx context.Context) (keyring.KeyManager, error) {
-	addr := os.Getenv("OPENBAO_ADDR")
-	token := os.Getenv("OPENBAO_TOKEN")
-	if addr == "" || token == "" {
-		return nil, errors.New("natsx: OPENBAO_ADDR and OPENBAO_TOKEN are required for workspace encryption")
+	cfg := baoauth.ConfigFromEnv()
+	if cfg.Address == "" {
+		return nil, errors.New("natsx: OPENBAO_ADDR and OpenBao auth are required for workspace encryption")
+	}
+	tokens, err := baoauth.NewTokenSource(cfg)
+	if err != nil {
+		return nil, fmt.Errorf("natsx: OpenBao auth: %w", err)
 	}
 	km, err := openbaotransit.Open(ctx, openbaotransit.Config{
-		Address:   addr,
-		Token:     token,
-		MountPath: os.Getenv("OPENBAO_TRANSIT_MOUNT"),
+		Address:     cfg.Address,
+		TokenSource: tokens,
+		MountPath:   os.Getenv("OPENBAO_TRANSIT_MOUNT"),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("natsx: openbao transit: %w", err)

@@ -149,7 +149,7 @@ func TestK8sLoginFailureFailsClosed(t *testing.T) {
 	jwtFile := filepath.Join(t.TempDir(), "token")
 	writeJWT(t, jwtFile, "JWT-FAILURE-CANARY")
 	var logins atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		logins.Add(1)
 		w.WriteHeader(http.StatusForbidden)
 		_, _ = io.WriteString(w, `{"errors":["RESPONSE-BODY-CANARY"]}`)
@@ -176,6 +176,9 @@ func TestK8sLoginFailureFailsClosed(t *testing.T) {
 	req := newClientRequest(t, http.MethodGet, srv.URL+"/v1/runtime/data/telemetry/tenancy-tag", nil)
 	res, err := Do(srv.Client(), req, source)
 	got := logins.Load()
+	if res != nil {
+		_ = res.Body.Close()
+	}
 	if res != nil || !errors.Is(err, ErrTokenUnavailable) || got != 1 {
 		t.Fatalf("Do = (%v, %v), logins %d; want no data request after one failed login", res, err, got)
 	}
@@ -310,6 +313,7 @@ func TestDefaultsUnchanged(t *testing.T) {
 	}
 }
 
+//nolint:gosec // every credential in this function is a disclosure canary
 func TestNoSecretInLogs(t *testing.T) {
 	jwtFile := filepath.Join(t.TempDir(), "token")
 	writeJWT(t, jwtFile, "JWT-LOG-ONE")
@@ -317,14 +321,14 @@ func TestNoSecretInLogs(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
 	var login atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch login.Add(1) {
 		case 1:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{ //nolint:gosec // test canary, not a credential
 				"auth": map[string]any{"client_token": "CLIENT-LOG-ONE", "lease_duration": 120},
 			})
 		case 2:
-			_ = json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{ //nolint:gosec // test canary, not a credential
 				"auth": map[string]any{"client_token": "CLIENT-LOG-TWO", "lease_duration": 120},
 			})
 		default:
@@ -360,10 +364,11 @@ func TestNoSecretInLogs(t *testing.T) {
 	}
 }
 
+//nolint:gosec // the static token is a disclosure canary, not a credential
 func TestStaticTokenProductionWarnsOnce(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, nil))
-	logger.Info("test configuration", "config", Config{Token: "STATIC-LOG-CANARY"})
+	logger.Info("test configuration", "config", Config{Token: "STATIC-LOG-CANARY"}) //nolint:gosec // test canary
 	source, err := NewTokenSource(Config{Token: "STATIC-LOG-CANARY", Production: true, Logger: logger})
 	if err != nil {
 		t.Fatal(err)
@@ -373,7 +378,7 @@ func TestStaticTokenProductionWarnsOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	secondClient, err := NewTokenSource(Config{Token: "STATIC-LOG-CANARY", Production: true, Logger: logger})
+	secondClient, err := NewTokenSource(Config{Token: "STATIC-LOG-CANARY", Production: true, Logger: logger}) //nolint:gosec // test canary
 	if err != nil {
 		t.Fatal(err)
 	}

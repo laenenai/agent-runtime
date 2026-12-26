@@ -34,6 +34,7 @@ import (
 	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/approvalstate"
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 	"github.com/laenenai/agent-runtime/internal/callerauth"
 	"github.com/laenenai/agent-runtime/internal/controls"
 	"github.com/laenenai/agent-runtime/internal/events"
@@ -343,9 +344,15 @@ func run() error {
 	// encryption above). Every model call carries LiteLLM metadata, so the
 	// resolver is always configured; an unreadable secret refuses the call
 	// (model_key_unavailable).
+	baoTokens, err := baoauth.NewTokenSource(baoauth.ConfigFromEnv())
+	if err != nil {
+		return fmt.Errorf("runtime: OpenBao auth: %w", err)
+	}
 	modelKeys, err := modelkeys.New(modelkeys.Config{
-		Address: os.Getenv("OPENBAO_ADDR"),
-		Token:   os.Getenv("OPENBAO_TOKEN"),
+		Address:        os.Getenv("OPENBAO_ADDR"),
+		TokenSource:    baoTokens,
+		ModelKeysMount: os.Getenv("OPENBAO_MODEL_KEYS_MOUNT"),
+		RuntimeMount:   os.Getenv("OPENBAO_RUNTIME_MOUNT"),
 	})
 	if err != nil {
 		return fmt.Errorf("runtime: model keys: %w", err)

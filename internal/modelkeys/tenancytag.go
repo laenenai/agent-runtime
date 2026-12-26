@@ -15,8 +15,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
+
+	"github.com/laenenai/agent-runtime/internal/baoauth"
 )
 
 // tenancyTagWith computes the versioned tag from a secret and its KV v2
@@ -47,7 +50,7 @@ func writeLengthPrefixed(w interface{ Write([]byte) (int, error) }, s string) {
 // up within the refresh interval (tm<v+1>_ tags). The value is generated here,
 // sent only to OpenBao and never returned, printed or logged.
 func WriteTenancyTagSecret(ctx context.Context, address, token string, rotate bool) (version int, created bool, err error) {
-	r, err := New(Config{Address: address, Token: token})
+	r, err := New(Config{Address: address, Token: token, RuntimeMount: os.Getenv("OPENBAO_RUNTIME_MOUNT")})
 	if err != nil {
 		return 0, false, err
 	}
@@ -65,14 +68,13 @@ func WriteTenancyTagSecret(ctx context.Context, address, token string, rotate bo
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
-	endpoint := r.address + "/v1/" + mountRuntime + "/data/" + pathTenancyTag
+	endpoint := r.address + "/v1/" + r.runtimeMount + "/data/" + pathTenancyTag
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return 0, false, errors.New("modelkeys: build tenancy-tag write")
 	}
-	req.Header.Set("X-Vault-Token", r.token)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := r.client.Do(req)
+	res, err := baoauth.Do(r.client, req, r.tokens)
 	if err != nil {
 		return 0, false, errors.New("modelkeys: tenancy-tag write failed")
 	}
@@ -81,7 +83,7 @@ func WriteTenancyTagSecret(ctx context.Context, address, token string, rotate bo
 	switch {
 	case res.StatusCode == http.StatusBadRequest && !rotate && strings.Contains(string(resBody), "check-and-set"):
 		// The secret already exists: first setup is done.
-		_, v, err := r.readKV(ctx, mountRuntime, pathTenancyTag)
+		_, v, err := r.readKV(ctx, r.runtimeMount, pathTenancyTag)
 		if err != nil {
 			return 0, false, fmt.Errorf("modelkeys: read existing tenancy-tag secret: %w", err)
 		}
@@ -167,7 +169,7 @@ func (r *Resolver) derivedKey(ctx context.Context, mount, path, info string) ([]
 // compute a key the sweep will use, so nobody can plant a refusal under it.
 // An unreadable secret fails closed (ErrKeyUnavailable).
 func (r *Resolver) AbandonKeyMAC(ctx context.Context, run string, hour int64) (string, error) {
-	key, err := r.derivedKey(ctx, mountRuntime, pathTenancyTag, abandonKeyInfo)
+	key, err := r.derivedKey(ctx, r.runtimeMount, pathTenancyTag, abandonKeyInfo)
 	if err != nil {
 		return "", err
 	}
@@ -186,7 +188,7 @@ func (r *Resolver) AbandonKeyMAC(ctx context.Context, run string, hour int64) (s
 // replica and every replay; without the secret nobody can derive it from the
 // ids. An unreadable secret fails closed (ErrKeyUnavailable).
 func (r *Resolver) MCPIdempotencyKey(ctx context.Context, run, step string) (string, error) {
-	key, err := r.derivedKey(ctx, mountRuntime, pathTenancyTag, mcpKeyInfo)
+	key, err := r.derivedKey(ctx, r.runtimeMount, pathTenancyTag, mcpKeyInfo)
 	if err != nil {
 		return "", err
 	}
