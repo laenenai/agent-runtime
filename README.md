@@ -28,7 +28,7 @@ LLM-generated code running in network-isolated sandboxes.
 **Status** (main, 2026-12-26). Built:
 
 - The one-protocol core: the issuer registry in NATS KV with capability flags, `CreateThread` and `UpdateThreadSettings` from app-signed settings, app `SendMessage` on `threads.v1` with the `messages` digest, input links and output grants, `ListModels` with model classes, tenant separation per (issuer, tenant) and the command journal.
-- R3: signed approvals and control commands (stop, resume, `cancel_run`, `end_thread`, space-scoped), approval holds with continuation, the tenant → thread → run key hierarchy, the sealed held-state store, the run record, the app-signed watch token for `WatchRun`, run signals to the app and `GetRunStatus`, the app label, per-app model key, operational metrics, dashboards and our own dev OpenObserve. Every public Restate handler is a gate that requires a signed caller, behind the restate-ingress guard.
+- R3: signed approvals and control commands (stop, resume, `cancel_run`, `end_thread`, space-scoped), approval holds with continuation, the tenant → thread → run key hierarchy, the sealed held-state store, the run record, the app-signed watch token for `WatchRun`, run signals to the app and `GetRunStatus`, the app label, per-app model key, operational metrics, dashboards and our own dev OpenObserve. Every public Restate handler is a gate that requires a signed caller. The bridge calls through the restate-ingress guard; apigw deliberately calls normal Restate ingress directly.
 - NATS: three isolated accounts (CORE, KEYS, SKILLS) with per-identity permissions, and the object staging quarantine — nodes stage sealed chunks in `stage-<tenant>`, the runtime verifies each set and finalizes it into `ws-<tenant>`, and every sealed object write goes through the verified writer `natsx.VerifiedPut` (see "NATS TLS and credentials").
 - From before: the dev stack end to end with a dev issuer standing in for an app; skills from directories; the operator kill switch, also enforced at agentgateway; MCP tools; encrypted temporary storage; sandbox images; Docker and Firecracker backends; the pn55 KVM lab (see "Lab (PN55)").
 
@@ -46,7 +46,7 @@ Agreed, not built yet: removing the legacy run-token path (R3 Task 12); `ShredTh
 | `cmd/sandboxd` | Per-node daemon: claims sandbox sessions from NATS and runs them in a backend |
 | `cmd/sandboxd-lab` | The synthetic test driver for the sandboxd KVM lab (`provision`, `ready`, `conformance`, `cold-start`, `promise1`, `promise9`, `f1`): measurements and destructive fault injection, deliberately separate from `cmd/sandboxd` (see "Lab (PN55)") |
 | `cmd/envd` | The agent inside each sandbox: exec (bash, persistent python), files |
-| `cmd/artctl` | CLI: `chat` (the Go SDK reference app), and the operator commands `kill`, `resume`, `controls`, `issuers apply`, `tools apply`, `tenancy-tag init` and `rotate` |
+| `cmd/artctl` | CLI: `chat` (the Go SDK reference app), and the operator commands `kill`, `resume`, `controls`, `issuers apply`, `tools apply`, `tenancy-tag init` and `tenancy-tag rotate` |
 | `cmd/gatewayctl` | Renders the kill-switch deny list into agentgateway's config (dev compose sidecar) |
 | `cmd/skillbundle` | Packages one skill folder and prints its canonical hash (`scripts/skill-bundle.sh` wraps it) |
 | `cmd/devissuer` | Development only: plays the app on 127.0.0.1. Signs thread settings and message tokens, presigns input links and output grants on the dev SeaweedFS, and still mints legacy run tokens |
@@ -59,7 +59,7 @@ and toolsd behind the same `serve`, and `artctl` absorbing `gatewayctl` and
 `docs/superpowers/plans/2026-12-18-binaries.md`; `envd`, `sandboxd` and
 `devissuer` stay separate as security boundaries (ADR 0004).
 
-Sandbox backends: `firecracker` (production; jailed microVMs, no network device), `docker` (development; `--network none`, read-only rootfs, all capabilities dropped) and `local` (unit tests only; no isolation). Per ADR 0009 (accepted), every active execution segment gets a clean VM: the Thread keeps the encrypted files, never a warm VM, and the VM is archived and destroyed at terminal endings and approval holds.
+Sandbox backends: `firecracker` (production; jailed microVMs, no network device), `docker` (development; `--network none`, read-only rootfs, all capabilities dropped) and `local` (unit tests only; no isolation). ADR 0009 is accepted; implementation planned (M5); today a thread keeps its VM. The accepted target is a clean VM per active execution segment: the Thread keeps the encrypted files, never a warm VM, and the VM is archived and destroyed at terminal endings and approval holds.
 
 ## Prerequisites
 
@@ -97,8 +97,9 @@ also generates the dev TLS certificates and the JetStream encryption key under
 The containers (`deploy/dev/compose.yaml`) are Restate, NATS, OpenBao,
 SeaweedFS, SearXNG, the notes MCP server, toolsd (with Frankfurter for rates),
 agentgateway, gatewayctl and our OpenObserve. The launcher creates the
-tenancy-tag secret every model call needs with `artctl tenancy-tag init` before
-any process starts, and before the runtime starts it applies
+tenancy-tag secret every model call needs with `artctl tenancy-tag init` after
+the containers start and before any supervised Go component starts. Before the
+runtime starts it applies
 `deploy/dev/issuers.yaml` (one dev app, no capabilities) with
 `artctl issuers apply` (the runtime refuses to start without an issuer entry).
 `mise run chat` (`artctl chat`) is the reference
@@ -295,20 +296,22 @@ Every NATS client goes through `natsx.Connect`. It takes `--nats-ca`,
 (the service-style binaries read `NATS_CA`, `NATS_USER`, `NATS_PASSWORD` and
 `NATS_CREDS` from the environment instead of flags, so credentials never appear
 in a process listing). Processes with a KEYS connection (runtime, apigw,
-artctl, gatewayctl) take a second set: `KEYS_NATS_USER` and
+artctl, gatewayctl and `sandboxd-lab provision`) take a second set: `KEYS_NATS_USER` and
 `KEYS_NATS_PASSWORD` in development, `KEYS_NATS_CREDS` in production. `NATS_CA`
 turns on TLS and verifies the server against that CA. Each client also gets a
 per-identity inbox prefix `_INBOX.<identity>.`; the server permissions let it
 subscribe only to its own inbox tree, never the shared `_INBOX.>`.
 
 The shared skill store (`skills-<tenant key>` object stores) lives in its own
-account, `SKILLS`, with no exports or imports. Its only user is the
-runtime's third connection, `runtime-skills` (`SKILL_STORE_NATS_USER` and
+account, `SKILLS`, with no exports or imports. The runtime reaches it through
+its third connection, `runtime-skills` (`SKILL_STORE_NATS_USER` and
 `SKILL_STORE_NATS_PASSWORD` in dev, `SKILL_STORE_NATS_CREDS` in production, on
-the same `NATS_URL` and `NATS_CA`). Every other identity is in CORE or KEYS,
-where those streams do not exist, so no sandbox node can see, write, read or
-purge a skill store. With `RUNTIME_ENV=production` the runtime refuses to start
-without it; in development it runs without the store and says so once.
+the same `NATS_URL` and `NATS_CA`). Development also has the test-only
+`skills-test-admin` and reset-only `skills-reset` identities in `SKILLS`; every
+other identity is in CORE or KEYS, where those streams do not exist, so no
+sandbox node can see, write, read or purge a skill store. With
+`RUNTIME_ENV=production` the runtime refuses to start without it; in development
+it runs without the store and says so once.
 
 The runtime creates the durable `sandboxd` consumer on `SANDBOX_SESSIONS` at
 startup. A sandbox node looks it up rather than creating it, and cannot create,
@@ -415,6 +418,21 @@ Each piece on its own, for when you are changing one of them:
 
 ```bash
 mise run dev-up                                         # certs + JS key, then the containers
+
+# dev-up is infra-only and waits only for OpenObserve. Wait for openbao-init
+# to create the mounts before creating the tenancy-tag secret (30s maximum).
+for _ in {1..60}; do
+  mounts="$(curl -fsS -H 'X-Vault-Token: dev-root-token' \
+    http://127.0.0.1:18210/v1/sys/mounts 2>/dev/null || true)"
+  if jq -e 'has("transit/") and has("runtime/") and has("model-keys/")' \
+    >/dev/null 2>&1 <<<"$mounts"; then
+    break
+  fi
+  sleep 0.5
+done
+jq -e 'has("transit/") and has("runtime/") and has("model-keys/")' \
+  >/dev/null 2>&1 <<<"$mounts" || { echo 'openbao-init did not finish' >&2; exit 1; }
+
 mise run image-docker                                   # sandbox image for the docker backend
 mise run image-docker -- docs                           # the docs image (Office, fonts, OCR)
 
@@ -439,7 +457,8 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   RESTATE_IDENTITY_PUBLIC_KEY="$(cat build/dev/certs/restate-identity.pub)" \
   LITELLM_URL=https://litellm.example LITELLM_API_KEY=... \
   RESTATE_INGRESS=http://127.0.0.1:18080 \
-  MODEL=deepseek-ai/DeepSeek-V4.1-Flash SKILL_SOURCE=dir SKILLS_DIR=skills/examples,skills/vendor/anthropic \
+  MODEL=deepseek-ai/DeepSeek-V4.1-Flash MODEL_CLASSES=deepseek-ai/DeepSeek-V4.1-Flash=public \
+  SKILL_SOURCE=dir SKILLS_DIR=skills/examples,skills/vendor/anthropic \
   SKILL_URL_HOSTS=file \
   mise exec -- go run ./cmd/runtime
 mise run restate:register                               # register it with Restate (after each restart or runtime change; docs/runbooks/restate.md)
@@ -468,7 +487,7 @@ NATS_URL=nats://127.0.0.1:14222 NATS_CA=build/dev/certs/ca.pem \
   APP_JWKS_URL=http://127.0.0.1:18095/.well-known/jwks.json \
   APP_ISSUER=http://127.0.0.1:18095 \
   OPENBAO_ADDR=http://127.0.0.1:18210 OPENBAO_TOKEN=dev-root-token \
-  MODELS=deepseek-ai/DeepSeek-V4.1-Flash \
+  MODELS=deepseek-ai/DeepSeek-V4.1-Flash MODEL_CLASSES=deepseek-ai/DeepSeek-V4.1-Flash=public \
   mise exec -- go run ./cmd/apigw
 
 # 3. end-to-end check: upload a CSV, ask a question only code can answer
@@ -579,25 +598,28 @@ curl -s -XPOST http://127.0.0.1:8088/laenenai.agentruntime.v1.ThreadService/List
 ## Roadmap
 
 - **SDKs** under `sdk/`: the Go, Rust and Python SDKs are built (see "Build
-  your own app"); TypeScript follows. The generated Connect code is committed —
-  `sdk/go/gen`, `sdk/rust/src/gen` (`mise run sdk:rust:generate`) and
-  `sdk/python/src/agent_runtime_sdk/gen` — from the contract protos in
-  `docs/contracts/app-runtime-v1/`. `artctl` uses only the Go SDK: the depguard
-  rule `artctl-sdk-only` keeps the runtime's own auth code and generated
-  clients out of it. Plan: `docs/superpowers/plans/2026-12-18-sdk-go-rust.md`.
+  your own app"); TypeScript follows. Generated code is committed from the
+  contract protos in `docs/contracts/app-runtime-v1/`: `sdk/go/gen` and
+  `sdk/python/src/agent_runtime_sdk/gen` include Connect code;
+  `sdk/rust/src/gen` (`mise run sdk:rust:generate`) holds generated Protobuf
+  types only, while the Rust Connect client/server code is handwritten
+  separately. The app-side `artctl chat` command uses only the Go SDK: the
+  depguard rule `artctl-sdk-only` keeps the runtime's own auth code and
+  generated clients out of it; operator commands use NATS and internal
+  packages. Plan: `docs/superpowers/plans/2026-12-18-sdk-go-rust.md`.
 - **Binary consolidation**: partly done (see "Pieces"); the rest is planned in
   `docs/superpowers/plans/2026-12-18-binaries.md` — runtime, apigw, bridge and
-  toolsd behind `agent-runtime serve`, `artctl` absorbing `gatewayctl` and
-  `skillbundle`, and the operator commands becoming
-  `artctl control stop|resume|list` (today `kill`, `resume`, `controls`).
+  toolsd behind `agent-runtime serve`, and `artctl` absorbing `gatewayctl` and
+  `skillbundle` while preserving the existing operator subcommand names.
 - **Operator console**: a small web UI on a separate operator listener, served
   by `apigw` behind operator login — an embedded React SPA calling a small
   Connect operator API, built on the Go SDK, after R3 (planned; the roadmap's
   "OC" section has the detail).
 - **API v1**: the unsigned draft "Architecture and API v1" (the next public
-  API surface); only its decision O-6, gateway TLS, is implemented
-  (`docs/runbooks/apigw-tls.md`). The draft is not signed, so nothing in it is
-  a promise.
+  API surface). Owner decision O-5 plans `artctl control stop|resume|list`; a
+  branch is in review, and main still uses `kill`, `resume`, `controls`. Only
+  decision O-6, gateway TLS, is implemented (`docs/runbooks/apigw-tls.md`). The
+  draft is not signed, so nothing in it is a promise.
 - **SkillDelivery** (R2): apps deliver skills to the runtime through the
   `skills` capability; the dev issuer will serve it from `SKILLS_DIR` for the
   home path.
