@@ -45,6 +45,28 @@ for tool in kubectl openssl jq sha256sum python3 mise; do
   command -v "$tool" >/dev/null 2>&1 || { echo "lab runtime deploy: $tool is required" >&2; exit 1; }
 done
 
+# Ed25519 key generation (caller keys, tool signing key, the Restate identity)
+# needs OpenSSL 3 or newer; macOS ships LibreSSL as /usr/bin/openssl, so the
+# binary is resolved the same way scripts/dev-certs.sh resolves it.
+openssl_bin="${OPENSSL_BIN:-}"
+if [ -z "$openssl_bin" ]; then
+  for candidate in \
+    "$(command -v openssl 2>/dev/null || true)" \
+    /opt/homebrew/bin/openssl \
+    /usr/local/bin/openssl \
+    /opt/homebrew/opt/openssl@3/bin/openssl \
+    /usr/local/opt/openssl@3/bin/openssl; do
+    if [ -n "$candidate" ] && [ -x "$candidate" ] && "$candidate" version 2>/dev/null | grep -qE '^OpenSSL ([3-9])\.'; then
+      openssl_bin="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$openssl_bin" ]; then
+  echo "lab runtime deploy: OpenSSL 3+ is required for the Ed25519 keys (macOS: brew install openssl@3, or set OPENSSL_BIN)" >&2
+  exit 1
+fi
+
 mkdir -p "$work/rendered"
 secret_work="$(mktemp -d "${TMPDIR:-/tmp}/agent-runtime-lab-secrets.XXXXXX")"
 chmod 700 "$secret_work"
@@ -79,7 +101,9 @@ require_group() {
 }
 
 # create_secret applies one Secret from files and literals through stdin.
-# File arguments look like key=path; literal arguments look like key=value.
+# Literal arguments carry an l: marker, file arguments an f: marker: a literal
+# value may itself contain slashes (an https URL does), so the shape of the
+# value can never decide how kubectl receives it.
 create_secret() {
   local name="$1"
   shift
@@ -87,8 +111,12 @@ create_secret() {
   local arg
   for arg in "$@"; do
     case "$arg" in
-      */*) args+=(--from-file="$arg") ;;
-      *) args+=(--from-literal="$arg") ;;
+      l:*) args+=(--from-literal="${arg#l:}") ;;
+      f:*) args+=(--from-file="${arg#f:}") ;;
+      *)
+        echo "lab runtime deploy: create_secret $name: unmarked argument" >&2
+        exit 1
+        ;;
     esac
   done
   lab_run 30s "${kube[@]}" -n "$namespace" create secret generic "$name" \
@@ -97,12 +125,11 @@ create_secret() {
 
 # ---------------------------------------------------------------- deploy params
 say "storing the LiteLLM deploy parameters (values are never printed)"
-litellm_args=(LITELLM_URL="$LITELLM_URL")
 if [ -n "${LITELLM_API_KEY:-}" ]; then
-  litellm_args+=(LITELLM_API_KEY="$LITELLM_API_KEY")
+  create_secret litellm-config "l:LITELLM_URL=$LITELLM_URL" "l:LITELLM_API_KEY=$LITELLM_API_KEY"
+else
+  create_secret litellm-config "l:LITELLM_URL=$LITELLM_URL"
 fi
-# shellcheck disable=SC2068
-create_secret litellm-config ${litellm_args[@]}
 
 # ---------------------------------------------------------------- NATS identity
 # The runtime reuses the sandboxd lab's NATS (TLS, CORE/KEYS/SKILLS accounts).
@@ -137,11 +164,11 @@ fi
 # working tree: the group is generated once and preserved whole.
 if require_group apigw-tls lab-pins lab-operator-client lab-app-client; then
   say "generating the lab CA, the apigw server certificate and the client certificates"
-  openssl genrsa -out "$secret_work/ca.key" 2048 >/dev/null 2>&1
-  openssl req -x509 -new -key "$secret_work/ca.key" -sha256 -days 3650 \
+  "$openssl_bin" genrsa -out "$secret_work/ca.key" 2048 >/dev/null 2>&1
+  "$openssl_bin" req -x509 -new -key "$secret_work/ca.key" -sha256 -days 3650 \
     -subj "/CN=agent-runtime-lab-ca" -out "$secret_work/ca.pem"
-  openssl genrsa -out "$secret_work/server.key" 2048 >/dev/null 2>&1
-  openssl req -new -key "$secret_work/server.key" -subj "/CN=agent-runtime.home.laenen.ai" \
+  "$openssl_bin" genrsa -out "$secret_work/server.key" 2048 >/dev/null 2>&1
+  "$openssl_bin" req -new -key "$secret_work/server.key" -subj "/CN=agent-runtime.home.laenen.ai" \
     -out "$secret_work/server.csr"
   cat > "$secret_work/server.ext" <<'EOF'
 basicConstraints = critical,CA:FALSE
@@ -149,39 +176,39 @@ keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
 subjectAltName = DNS:agent-runtime.home.laenen.ai
 EOF
-  openssl x509 -req -in "$secret_work/server.csr" -CA "$secret_work/ca.pem" \
+  "$openssl_bin" x509 -req -in "$secret_work/server.csr" -CA "$secret_work/ca.pem" \
     -CAkey "$secret_work/ca.key" -CAcreateserial -out "$secret_work/tls.crt" \
     -days 825 -sha256 -extfile "$secret_work/server.ext" >/dev/null 2>&1
   issue_client_cert() {
-    openssl genrsa -out "$secret_work/$1.key" 2048 >/dev/null 2>&1
-    openssl req -new -key "$secret_work/$1.key" -subj "/CN=$1" -out "$secret_work/$1.csr"
+    "$openssl_bin" genrsa -out "$secret_work/$1.key" 2048 >/dev/null 2>&1
+    "$openssl_bin" req -new -key "$secret_work/$1.key" -subj "/CN=$1" -out "$secret_work/$1.csr"
     cat > "$secret_work/$1.ext" <<'EOF'
 basicConstraints = critical,CA:FALSE
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = clientAuth
 EOF
-    openssl x509 -req -in "$secret_work/$1.csr" -CA "$secret_work/ca.pem" \
+    "$openssl_bin" x509 -req -in "$secret_work/$1.csr" -CA "$secret_work/ca.pem" \
       -CAkey "$secret_work/ca.key" -CAcreateserial -out "$secret_work/$1.crt" \
       -days 825 -sha256 -extfile "$secret_work/$1.ext" >/dev/null 2>&1
   }
   issue_client_cert lab-operator
   issue_client_cert lab-app
-  cert_pin() { openssl x509 -in "$1" -outform DER | sha256sum | awk '{print $1}'; }
+  cert_pin() { "$openssl_bin" x509 -in "$1" -outform DER | sha256sum | awk '{print $1}'; }
   create_secret apigw-tls \
-    "tls.crt=$secret_work/tls.crt" \
-    "tls.key=$secret_work/server.key" \
-    "ca.crt=$secret_work/ca.pem"
+    "f:tls.crt=$secret_work/tls.crt" \
+    "f:tls.key=$secret_work/server.key" \
+    "f:ca.crt=$secret_work/ca.pem"
   create_secret lab-pins \
-    "operator_client_cert_sha256=$(cert_pin "$secret_work/lab-operator.crt")" \
-    "lab_app_client_cert_sha256=$(cert_pin "$secret_work/lab-app.crt")"
+    "l:operator_client_cert_sha256=$(cert_pin "$secret_work/lab-operator.crt")" \
+    "l:lab_app_client_cert_sha256=$(cert_pin "$secret_work/lab-app.crt")"
   # The client pairs stay in the namespace for the operator and the lab test
   # app to present; they are the only copy.
   create_secret lab-operator-client \
-    "tls.crt=$secret_work/lab-operator.crt" \
-    "tls.key=$secret_work/lab-operator.key"
+    "f:tls.crt=$secret_work/lab-operator.crt" \
+    "f:tls.key=$secret_work/lab-operator.key"
   create_secret lab-app-client \
-    "tls.crt=$secret_work/lab-app.crt" \
-    "tls.key=$secret_work/lab-app.key"
+    "f:tls.crt=$secret_work/lab-app.crt" \
+    "f:tls.key=$secret_work/lab-app.key"
 else
   say "reusing the existing lab CA and certificates"
 fi
@@ -189,12 +216,12 @@ fi
 # ---------------------------------------------------------------- restate identity
 if require_group restate-identity restate-identity-public; then
   say "generating the Restate request-identity key pair"
-  openssl genpkey -algorithm ed25519 -out "$secret_work/identity.pem"
+  "$openssl_bin" genpkey -algorithm ed25519 -out "$secret_work/identity.pem"
   # Restate expects "publickeyv1_" plus the base58 encoding of the raw 32-byte
   # Ed25519 public key; the DER SubjectPublicKeyInfo is 44 bytes, so its last
   # 32 bytes are the key.
   public_key="$(
-    openssl pkey -in "$secret_work/identity.pem" -pubout -outform DER 2>/dev/null |
+    "$openssl_bin" pkey -in "$secret_work/identity.pem" -pubout -outform DER 2>/dev/null |
       tail -c 32 |
       python3 -c '
 import sys
@@ -215,8 +242,8 @@ while n:
 print("1" * zeros + out)
 '
   )"
-  create_secret restate-identity "identity.pem=$secret_work/identity.pem"
-  create_secret restate-identity-public "publickey=publickeyv1_$public_key"
+  create_secret restate-identity "f:identity.pem=$secret_work/identity.pem"
+  create_secret restate-identity-public "l:publickey=publickeyv1_$public_key"
 else
   say "reusing the existing Restate identity"
 fi
@@ -225,10 +252,10 @@ fi
 if require_group caller-keys-apigw caller-keys-runtime caller-keys-bridge caller-registry; then
   say "generating the caller keys and the caller registry"
   for role in apigw runtime bridge; do
-    openssl genpkey -algorithm ed25519 -out "$secret_work/caller-$role.pem"
+    "$openssl_bin" genpkey -algorithm ed25519 -out "$secret_work/caller-$role.pem"
   done
   caller_x() {
-    openssl pkey -in "$1" -pubout -outform DER 2>/dev/null |
+    "$openssl_bin" pkey -in "$1" -pubout -outform DER 2>/dev/null |
       tail -c 32 |
       base64 | tr '+/' '-_' | tr -d '='
   }
@@ -242,10 +269,10 @@ if require_group caller-keys-apigw caller-keys-runtime caller-keys-bridge caller
   "bridge":{"keys":{"lab-bridge-1":"$(caller_x "$secret_work/caller-bridge.pem")"},"allow":["SandboxGate/DeliverResult","SandboxGate/GetAssignment"]}
 }}
 EOF
-  create_secret caller-keys-apigw "caller-apigw.pem=$secret_work/caller-apigw.pem"
-  create_secret caller-keys-runtime "caller-runtime.pem=$secret_work/caller-runtime.pem"
-  create_secret caller-keys-bridge "caller-bridge.pem=$secret_work/caller-bridge.pem"
-  create_secret caller-registry "caller-registry.json=$secret_work/caller-registry.json"
+  create_secret caller-keys-apigw "f:caller-apigw.pem=$secret_work/caller-apigw.pem"
+  create_secret caller-keys-runtime "f:caller-runtime.pem=$secret_work/caller-runtime.pem"
+  create_secret caller-keys-bridge "f:caller-bridge.pem=$secret_work/caller-bridge.pem"
+  create_secret caller-registry "f:caller-registry.json=$secret_work/caller-registry.json"
 else
   say "reusing the existing caller keys and registry"
 fi
@@ -253,8 +280,8 @@ fi
 # ---------------------------------------------------------------- tool signing key
 if require_group tool-signing-key; then
   say "generating the tool signing key"
-  openssl genpkey -algorithm ed25519 -out "$secret_work/tool-signing.pem"
-  create_secret tool-signing-key "tool-signing.pem=$secret_work/tool-signing.pem"
+  "$openssl_bin" genpkey -algorithm ed25519 -out "$secret_work/tool-signing.pem"
+  create_secret tool-signing-key "f:tool-signing.pem=$secret_work/tool-signing.pem"
 else
   say "reusing the existing tool signing key"
 fi
