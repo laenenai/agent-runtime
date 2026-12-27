@@ -45,20 +45,25 @@ func archRead(t *testing.T, rel string) string {
 	return htmlCommentRE.ReplaceAllString(string(data), "")
 }
 
-// archNames reports whether page contains needle as a whole word: the byte
-// after a match must not be able to continue a name. A plain substring check
-// is not enough: cmd/sandboxd-lab must not satisfy the check for cmd/sandboxd,
-// and a link to 0001-x.mdx must not satisfy the check for 0001-x.md.
+// archNames reports whether page contains needle as a whole word: neither
+// the byte before a match nor the byte after it may be able to continue a
+// name. A plain substring check is not enough: cmd/sandboxd-lab must not
+// satisfy the check for cmd/sandboxd, a link to 0001-x.mdx must not satisfy
+// the check for 0001-x.md, and xcmd/zzz must not satisfy the check for
+// cmd/zzz.
 func archNames(page, needle string) bool {
 	for i := 0; ; {
 		j := strings.Index(page[i:], needle)
 		if j < 0 {
 			return false
 		}
-		i += j + len(needle)
-		if i >= len(page) || !isNameByte(page[i]) {
+		start := i + j
+		end := start + len(needle)
+		if (start == 0 || !isNameByte(page[start-1])) &&
+			(end >= len(page) || !isNameByte(page[end])) {
 			return true
 		}
+		i = end
 	}
 }
 
@@ -66,6 +71,31 @@ func archNames(page, needle string) bool {
 func isNameByte(c byte) bool {
 	return c == '-' || c == '_' ||
 		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// TestArchNamesWholeWord pins archNames' whole-word rule at both boundaries:
+// the byte before a match must not be able to continue a name either, so a
+// page that names only xcmd/zzz does not satisfy the check for cmd/zzz and
+// a directory renamed that way in the docs still fails the guard.
+func TestArchNamesWholeWord(t *testing.T) {
+	for _, tc := range []struct {
+		page, needle string
+		want         bool
+	}{
+		{"cmd/zzz", "cmd/zzz", true},
+		{"see cmd/zzz here", "cmd/zzz", true},
+		{"(cmd/zzz)", "cmd/zzz", true},
+		{"cmd/zzz-lab", "cmd/zzz", false},
+		{"cmd/zzz2", "cmd/zzz", false},
+		{"cmd/zzz-x/zzz", "cmd/zzz", false},
+		{"xcmd/zzz", "cmd/zzz", false},
+		{"xcmd/zzz names cmd/zzz too", "cmd/zzz", true},
+		{"no match at all", "cmd/zzz", false},
+	} {
+		if got := archNames(tc.page, tc.needle); got != tc.want {
+			t.Errorf("archNames(%q, %q) = %v, want %v", tc.page, tc.needle, got, tc.want)
+		}
+	}
 }
 
 // TestArchitectureDocsCoverRepo pins the three architecture pages to the
