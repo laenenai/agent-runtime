@@ -303,7 +303,12 @@ for var in RUNTIME_IMAGE APIGW_IMAGE TOOLSD_IMAGE LAB_OPS_IMAGE RESTATE_IMAGE; d
     *@sha256:*) ;;
     *) echo "lab runtime deploy: $var is not digest-pinned" >&2; exit 1 ;;
   esac
-  if ! grep -Fq -- "$ref" "$rendered"; then
+  # kustomize renders a digest-pinned image as <repo>@<digest>, dropping the
+  # tag, so compare the repository and digest, not the build's tag@digest.
+  repo="${ref%%@*}"
+  repo="${repo%:*}"
+  pinned="$repo@${ref#*@}"
+  if ! grep -Fq -- "image: $pinned" "$rendered"; then
     echo "lab runtime deploy: the rendered manifests do not carry $var; run scripts/lab-runtime-build-push.sh and commit the kustomization" >&2
     exit 1
   fi
