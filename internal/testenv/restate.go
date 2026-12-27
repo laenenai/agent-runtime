@@ -62,7 +62,7 @@ var restateRun = func(ctx context.Context, port int) (testcontainers.Container, 
 // startRestate gives every start attempt its own deadline. Reusing a failed
 // attempt's context makes the remaining attempts fail with the old deadline
 // instead of giving Docker a fresh chance on a loaded host.
-func startRestate(t *testing.T, ctx context.Context, port int) (testcontainers.Container, error) {
+func startRestate(ctx context.Context, t *testing.T, port int) (testcontainers.Container, error) {
 	t.Helper()
 	var ctr testcontainers.Container
 	var err error
@@ -136,7 +136,7 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 	// builds) that helper's readiness check can time out even though nothing
 	// is wrong, which made the merge gate fail at random. Retry the whole
 	// start a bounded number of times, removing any half-started container.
-	ctr, err := startRestate(t, ctx, port)
+	ctr, err := startRestate(ctx, t, port)
 	if err != nil {
 		t.Fatalf("testenv: start Restate: %v", err)
 	}

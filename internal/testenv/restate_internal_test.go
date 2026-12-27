@@ -30,7 +30,7 @@ func TestStartRestateRetriesWithFreshAttemptContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, err := startRestate(t, ctx, 12345); err != nil {
+	if _, err := startRestate(ctx, t, 12345); err != nil {
 		t.Fatalf("start Restate after a transient first failure: %v", err)
 	}
 	if len(attempts) != 2 {
