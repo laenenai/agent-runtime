@@ -207,14 +207,17 @@ if [ "$lb_ip_files" != "$runtime_lab_dir/apigw-lb-ip.patch.yaml" ]; then
   err 'the LoadBalancer IP must appear in exactly one file: apigw-lb-ip.patch.yaml'
 fi
 
+# The PN55's LoadBalancer IPs come from Cilium LB-IPAM: the patch claims the
+# address by annotation only — spec.loadBalancerIP is deprecated and must not
+# come back — and pins externalTrafficPolicy.
 for text in \
   'namespace: agent-runtime-lab' \
-  'TODO(homelab)' \
-  'loadBalancerIP: 192.168.10.253' \
-  'the homelab session' \
+  'lbipam.cilium.io/ips: "192.168.10.253"' \
+  'externalTrafficPolicy: Cluster' \
   'one place the address appears'; do
   require_literal "$runtime_lab_dir/apigw-lb-ip.patch.yaml" "$text"
 done
+forbid_literal "$runtime_lab_dir/apigw-lb-ip.patch.yaml" 'loadBalancerIP'
 
 # The builder is scripts/lab-build-push.sh's, and this script uses it strictly
 # read-only: no Namespace apply, no buildx create/rm, no --bootstrap.
