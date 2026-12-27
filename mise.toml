@@ -110,7 +110,7 @@ env = { CGO_ENABLED = "1", CC = "cc" }
 # internal/agent runs ~11 min (Restate containers); -race makes it longer than go test's 10 min default.
 # Bound package parallelism: every Restate-backed package can run Restate and an
 # sshd sidecar, while two heavy-lock lanes share this 18-core host.
-run = "go test -p=4 ./... -race -timeout 45m"
+run = "go test -p=2 ./... -race -timeout 45m"
 
 [tasks.vuln]
 description = "Report reachable Go vulnerabilities."
