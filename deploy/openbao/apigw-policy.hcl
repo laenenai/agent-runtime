@@ -41,8 +41,14 @@ path "transit/decrypt/kek-agent-runtime-*" {
   capabilities = ["update"]
 }
 
+# OpenBao (2.7.4) checks the transit key-creation endpoint as "update", not
+# "create": with "create" alone a first-use key creation is denied (verified on
+# the PN55 lab by homelab, 2026-12-27). "update" also permits key config changes
+# and rotate under this glob; accepted by the lead: at worst a denial of service,
+# since the gateway holds no delete, export or config-deletion grant and can
+# already decrypt everything it serves.
 path "transit/keys/kek-agent-runtime-*" {
-  capabilities = ["create"]
+  capabilities = ["create", "update"]
 }
 
 path "transit/keys/destroyed-kek-agent-runtime-*" {
