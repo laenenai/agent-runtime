@@ -95,8 +95,18 @@ type missingInterface struct {
 // behaviour on go1.27.3, not the godoc summary: fmt consults Stringer for %v,
 // %s, %q, %x and %X and for no other verb, which is why Formatter is required
 // rather than merely nice.
+//
+// An error is its own rendering: its text was fixed when it was assembled,
+// and no interface can redact it after the fact, so the interface half of
+// the discipline does not apply to one. The containment half applies in
+// full — an error's renderings are its text under the fmt verbs — and the
+// guarantee it checks must come from the code that builds the error, which
+// is why callers pass store and transport failures here.
 func missingRedactionInterfaces(v any) []missingInterface {
 	var missing []missingInterface
+	if _, ok := v.(error); ok {
+		return missing
+	}
 	if _, ok := v.(fmt.Stringer); !ok {
 		missing = append(missing, missingInterface{"fmt.Stringer", "%v, %s, %q, %x, %X, print and string concatenation"})
 	}

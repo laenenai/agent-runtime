@@ -9,6 +9,7 @@ package apphosttest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -141,6 +142,28 @@ func TestFormatterIsRequiredEvenWithFourOtherInterfaces(t *testing.T) {
 		return strings.HasPrefix(l.encoding, "byte-wise")
 	}) {
 		t.Errorf("no byte-wise encoding was detected, so the %%d/%%c/%%o/%%b needles are not working:\n%s", formatLeaks(leaks))
+	}
+}
+
+// TestErrorValuesAreTheirOwnRendering pins both halves of the error mode: no
+// interface is required of an error, because its text was fixed when it was
+// assembled and nothing can redact it after the fact, and the containment
+// half still applies to that text in full — an error quoting the material is
+// flagged through the fmt verbs, which is how a store or transport failure
+// leaks a path.
+func TestErrorValuesAreTheirOwnRendering(t *testing.T) {
+	t.Parallel()
+
+	clean := fmt.Errorf("store: sync object: %w", errors.New("unavailable"))
+	if missing := missingRedactionInterfaces(clean); len(missing) != 0 {
+		t.Errorf("missingRedactionInterfaces(error) = %v, want none: an error is its own rendering", missing)
+	}
+	if leaks := renderingLeaks(clean, selfTestMaterial); len(leaks) != 0 {
+		t.Errorf("a clean error was reported as leaking:\n%s", formatLeaks(leaks))
+	}
+	leaky := fmt.Errorf("store: open %s: unavailable", selfTestMaterial)
+	if leaks := renderingLeaks(leaky, selfTestMaterial); len(leaks) == 0 {
+		t.Fatal("an error whose text quotes the material was reported as leaking nothing")
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/laenenai/agent-runtime/apphost/apphosttest"
 	"github.com/laenenai/agent-runtime/apphost/blob"
 	"github.com/laenenai/agent-runtime/apphost/domain"
 )
@@ -80,6 +81,17 @@ func assertSyncedTempFile(t *testing.T, rec *recorder, key blob.Key) {
 	}
 }
 
+// assertErrorHidesCanaries checks that a store failure carries none of the
+// given values in any rendering. The canaries are storage internals: the
+// root directory, the temporary object a failed Put used, and the key in its
+// path and hex forms.
+func assertErrorHidesCanaries(t *testing.T, err error, canaries ...string) {
+	t.Helper()
+	for _, canary := range canaries {
+		apphosttest.NoSecretLeaksInAnyRendering(t, err, []byte(canary))
+	}
+}
+
 // TestFsblobPutSyncProtocol pins the durability protocol over the operations
 // themselves: every directory Put creates is followed by a sync of its
 // parent, and the file is synced before the rename that moves it into place.
@@ -132,7 +144,8 @@ func TestFsblobPutSyncProtocol(t *testing.T) {
 }
 
 // TestFsblobPutSyncFileFailure pins that a failed file sync fails the Put,
-// leaves nothing at the destination and cleans up the temporary object.
+// leaves nothing at the destination, cleans up the temporary object, and
+// carries none of the storage internals it ran over.
 func TestFsblobPutSyncFileFailure(t *testing.T) {
 	dir := t.TempDir()
 	store, err := New(dir)
@@ -140,10 +153,17 @@ func TestFsblobPutSyncFileFailure(t *testing.T) {
 		t.Fatalf("New(): %v", err)
 	}
 	key := blob.KeyFor(issuerA, hashA)
-	store.ops.syncFile = func(*os.File) error { return errSimulated }
+	var tempName string
+	store.ops.syncFile = func(file *os.File) error {
+		tempName = file.Name()
+		return errSimulated
+	}
 	err = store.Put(context.Background(), key, []byte("bundle"))
 	if !errors.Is(err, blob.ErrUnavailable) {
 		t.Fatalf("Put() error = %v, want ErrUnavailable", err)
+	}
+	if tempName == "" {
+		t.Fatal("the failed Put never synced a temporary object")
 	}
 	if _, err := store.Get(context.Background(), key); !errors.Is(err, blob.ErrNotFound) {
 		t.Errorf("something exists at the destination key: %v", err)
@@ -163,28 +183,82 @@ func TestFsblobPutSyncFileFailure(t *testing.T) {
 	if len(leftovers) != 0 {
 		t.Errorf("a failed Put left temporary objects behind: %v", leftovers)
 	}
+	assertErrorHidesCanaries(t, err,
+		dir,
+		tempName,
+		strings.TrimPrefix(tempName, dir+"/"),
+		key.String(),
+		hashA.Hex(),
+	)
 }
 
 // TestFsblobPutSyncDirFailureAfterRename pins that a failed directory sync
 // after the rename fails the Put but leaves the object in place: it is
 // content-addressed, so a later Get still serves it and a later Put keeps it.
+// The failure's text carries none of the storage internals it ran over.
 func TestFsblobPutSyncDirFailureAfterRename(t *testing.T) {
-	store, err := New(t.TempDir())
+	dir := t.TempDir()
+	store, err := New(dir)
 	if err != nil {
 		t.Fatalf("New(): %v", err)
 	}
 	if err := store.Put(context.Background(), blob.KeyFor(issuerA, hashA), []byte("first")); err != nil {
 		t.Fatalf("warm-up Put(): %v", err)
 	}
-	// The directories exist, so the next object's only directory sync is the
-	// one after the rename.
+	// Record the temporary object the next Put uses; the failing directory
+	// sync is the only one left for it (the directories exist).
+	productionSyncFile := store.ops.syncFile
+	var tempName string
+	store.ops.syncFile = func(file *os.File) error {
+		tempName = file.Name()
+		return productionSyncFile(file)
+	}
 	store.ops.syncDir = func(string) error { return errSimulated }
 	key := blob.KeyFor(issuerA, hashB)
-	if err := store.Put(context.Background(), key, []byte("second")); err == nil || !errors.Is(err, blob.ErrUnavailable) {
-		t.Fatalf("Put() error = %v, want an ErrUnavailable-wrapped failure", err)
+	putErr := store.Put(context.Background(), key, []byte("second"))
+	if putErr == nil || !errors.Is(putErr, blob.ErrUnavailable) {
+		t.Fatalf("Put() error = %v, want an ErrUnavailable-wrapped failure", putErr)
+	}
+	if tempName == "" {
+		t.Fatal("the failed Put never synced a temporary object")
 	}
 	got, err := store.Get(context.Background(), key)
 	if err != nil || string(got) != "second" {
 		t.Fatalf("Get() = %q, %v; the object did not stay in place", got, err)
 	}
+	assertErrorHidesCanaries(t, putErr,
+		dir,
+		tempName,
+		strings.TrimPrefix(tempName, dir+"/"),
+		key.String(),
+		hashB.Hex(),
+	)
+}
+
+// TestFsblobGetUnreadableRootHidesPaths pins that a filesystem failure during
+// a Get maps to ErrUnavailable and discloses neither the root directory nor
+// the key.
+func TestFsblobGetUnreadableRootHidesPaths(t *testing.T) {
+	dir := t.TempDir()
+	store, err := New(dir)
+	if err != nil {
+		t.Fatalf("New(): %v", err)
+	}
+	key := blob.KeyFor(issuerA, hashA)
+	if err := store.Put(context.Background(), key, []byte("bundle")); err != nil {
+		t.Fatalf("warm-up Put(): %v", err)
+	}
+	t.Cleanup(func() {
+		// #nosec G302 -- 0700 is t.TempDir's own directory mode, restored so
+		// the test's cleanup can remove the tree.
+		_ = os.Chmod(dir, 0o700)
+	})
+	if err := os.Chmod(dir, 0o000); err != nil {
+		t.Fatalf("make the root unreadable: %v", err)
+	}
+	_, getErr := store.Get(context.Background(), key)
+	if !errors.Is(getErr, blob.ErrUnavailable) {
+		t.Fatalf("Get() error = %v, want ErrUnavailable", getErr)
+	}
+	assertErrorHidesCanaries(t, getErr, dir, key.String(), hashA.Hex())
 }
