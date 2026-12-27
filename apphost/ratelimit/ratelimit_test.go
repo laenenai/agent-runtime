@@ -285,31 +285,108 @@ func TestBucketsNeverShareAcrossApps(t *testing.T) {
 
 // TestBucketsSeparateScopes proves each scope counts its own requests
 // (contract §3.5): the limits are per scope, so a caller that exhausted one
-// scope's budget still has every other scope's budget untouched.
+// scope's budget still has every other scope's budget untouched — bucket by
+// bucket, so every bucket key is proven to carry the scope on its own. In
+// each subtest the calls that fill the bucket vary every other key field,
+// so only the bucket under test can refuse.
 func TestBucketsSeparateScopes(t *testing.T) {
 	t.Parallel()
 
 	const big = 1 << 20
-	limits := map[ratelimit.Scope]ratelimit.Limits{
-		ratelimit.ScopeStatus: {PerRun: 1, PerThread: big, PerTenant: big, PerRuntime: big},
-		ratelimit.ScopeSearch: {PerRun: 1, PerThread: big, PerTenant: big, PerRuntime: big},
-		ratelimit.ScopeFetch:  {PerRun: 1, PerThread: big, PerTenant: big, PerRuntime: big},
+	buckets := []struct {
+		name   string
+		limits ratelimit.Limits
+		// exhaust fills the status bucket of this kind and returns the
+		// key the search and fetch calls will reuse.
+		exhaust func(t *testing.T, l *ratelimit.Limiter) ratelimit.Key
+	}{
+		{
+			name:   "run",
+			limits: ratelimit.Limits{PerRun: 1, PerThread: big, PerTenant: big, PerRuntime: big},
+			exhaust: func(t *testing.T, l *ratelimit.Limiter) ratelimit.Key {
+				key := runKey(testApp, testDeployment, testTenant, testThread, "run-1")
+				if ok, _ := l.Allow(ratelimit.ScopeStatus, key); !ok {
+					t.Fatal("the first status call was refused")
+				}
+				if ok, _ := l.Allow(ratelimit.ScopeStatus, key); ok {
+					t.Fatal("the second status call was admitted; want the status run bucket full")
+				}
+				return key
+			},
+		},
+		{
+			name:   "thread",
+			limits: ratelimit.Limits{PerRun: big, PerThread: 2, PerTenant: big, PerRuntime: big},
+			exhaust: func(t *testing.T, l *ratelimit.Limiter) ratelimit.Key {
+				for _, mjti := range []string{"run-1", "run-2"} {
+					key := runKey(testApp, testDeployment, testTenant, testThread, mjti)
+					if ok, _ := l.Allow(ratelimit.ScopeStatus, key); !ok {
+						t.Fatalf("the %s status call was refused", mjti)
+					}
+				}
+				key := runKey(testApp, testDeployment, testTenant, testThread, "run-3")
+				if ok, _ := l.Allow(ratelimit.ScopeStatus, key); ok {
+					t.Fatal("the third status call was admitted; want the status thread bucket full")
+				}
+				return key
+			},
+		},
+		{
+			name:   "tenant",
+			limits: ratelimit.Limits{PerRun: big, PerThread: big, PerTenant: 2, PerRuntime: big},
+			exhaust: func(t *testing.T, l *ratelimit.Limiter) ratelimit.Key {
+				for _, thread := range []string{testThread, testThread[:len(testThread)-1] + "4"} {
+					key := runKey(testApp, testDeployment, testTenant, thread, "run-1")
+					if ok, _ := l.Allow(ratelimit.ScopeStatus, key); !ok {
+						t.Fatalf("the %s status call was refused", thread)
+					}
+				}
+				key := runKey(testApp, testDeployment, testTenant, testThread[:len(testThread)-1]+"5", "run-1")
+				if ok, _ := l.Allow(ratelimit.ScopeStatus, key); ok {
+					t.Fatal("the third status call was admitted; want the status tenant bucket full")
+				}
+				return key
+			},
+		},
+		{
+			name:   "runtime deployment",
+			limits: ratelimit.Limits{PerRun: big, PerThread: big, PerTenant: big, PerRuntime: 2},
+			exhaust: func(t *testing.T, l *ratelimit.Limiter) ratelimit.Key {
+				for _, tenant := range []string{testTenant, testTenant[:len(testTenant)-1] + "4"} {
+					key := runKey(testApp, testDeployment, tenant, tenant, "run-1")
+					if ok, _ := l.Allow(ratelimit.ScopeStatus, key); !ok {
+						t.Fatalf("the %s status call was refused", tenant)
+					}
+				}
+				third := testTenant[:len(testTenant)-1] + "5"
+				key := runKey(testApp, testDeployment, third, third, "run-1")
+				if ok, _ := l.Allow(ratelimit.ScopeStatus, key); ok {
+					t.Fatal("the third status call was admitted; want the status runtime bucket full")
+				}
+				return key
+			},
+		},
 	}
-	now, _ := newClock(testStart)
-	limiter := ratelimit.New(limits, now)
-	key := runKey(testApp, testDeployment, testTenant, testThread, "run-1")
 
-	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
-		t.Fatal("the first status call was refused")
-	}
-	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); ok {
-		t.Fatal("the second status call was admitted; want the status budget spent")
-	}
-	if ok, _ := limiter.Allow(ratelimit.ScopeSearch, key); !ok {
-		t.Fatal("the search call was refused by the status budget; want each scope's buckets separate")
-	}
-	if ok, _ := limiter.Allow(ratelimit.ScopeFetch, key); !ok {
-		t.Fatal("the fetch call was refused by the status budget; want each scope's buckets separate")
+	for _, bucket := range buckets {
+		bucket := bucket
+		t.Run(bucket.name, func(t *testing.T) {
+			t.Parallel()
+			now, _ := newClock(testStart)
+			limiter := ratelimit.New(map[ratelimit.Scope]ratelimit.Limits{
+				ratelimit.ScopeStatus: bucket.limits,
+				ratelimit.ScopeSearch: bucket.limits,
+				ratelimit.ScopeFetch:  bucket.limits,
+			}, now)
+
+			key := bucket.exhaust(t, limiter)
+			if ok, _ := limiter.Allow(ratelimit.ScopeSearch, key); !ok {
+				t.Fatalf("the search call was refused through the spent status %s bucket; want each scope's buckets separate", bucket.name)
+			}
+			if ok, _ := limiter.Allow(ratelimit.ScopeFetch, key); !ok {
+				t.Fatalf("the fetch call was refused through the spent status %s bucket; want each scope's buckets separate", bucket.name)
+			}
+		})
 	}
 }
 
