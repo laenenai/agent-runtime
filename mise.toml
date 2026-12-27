@@ -130,6 +130,7 @@ bash scripts/dev_tools_test.sh
 bash scripts/lab_scripts_test.sh
 bash scripts/observe_dashboards_test.sh
 bash scripts/litellm_callbacks_check.sh
+bash scripts/arch_html_test.sh
 """
 
 [tasks.dev]
