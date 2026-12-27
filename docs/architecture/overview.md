@@ -1,6 +1,6 @@
 # Agent Runtime — Architecture Overview
 
-- **Date:** 2026-12-15 · **Updated:** 2026-12-27 (verified against main, commit 8556b67)
+- **Date:** 2026-12-15 · **Updated:** 2026-12-27 (verified against main, commit 27a9fde)
 - **Design:** [`docs/specs/2026-12-15-agent-runtime-design.md`](../specs/2026-12-15-agent-runtime-design.md)
 - **Interactive map:** [`map.html`](map.html): open it in a browser for the clickable system diagram, a step-by-step run, trust boundaries, thread and sandbox lifecycle, run modes, and build status. Keep it in step with the code: it is the first thing new team members should read.
 - **Authorization flow:** [`authz.html`](authz.html): what an app signs, the tokens the runtime mints per call, how tools get the person's own access, where each check happens, and which attacks stop where.
@@ -49,8 +49,8 @@ flowchart LR
     s3[(App's S3)]
   end
 
-  subgraph sbxzone["Sandbox zone — own VLAN, 12 nodes"]
-    sandboxd[sandboxd ×12]
+  subgraph sbxzone["Sandbox zone — own VLAN"]
+    sandboxd[sandboxd<br/>sandbox workers]
     vm[Firecracker microVMs<br/>no NIC · envd over vsock]
   end
 
@@ -105,7 +105,7 @@ agent-runtime/
 │                          # (the app-runtime-v1 callback protos live in docs/contracts/app-runtime-v1/)
 ├── gen/go/  gen/openapi/   # generated Go + the OpenAPI document (committed)
 │
-├── cmd/                   # one directory per binary (13 today — see the Pieces table in README.md)
+├── cmd/                   # one directory per binary (13 today)
 │   ├── agent-runtime/  runtime/  apigw/  bridge/  sandboxd/  sandboxd-lab/  envd/
 │   ├── artctl/  gatewayctl/  toolsd/  skillbundle/  devissuer/  apphost/
 ├── internal/              # runtime packages, nothing importable from outside
@@ -133,7 +133,7 @@ agent-runtime/
     └── superpowers/plans/
 ```
 
-Planned but not present yet: `db/` with sqlc migrations (first needed by apphost's Postgres store, plan 2026-12-26-apphost-r1 Task 3) and the `web/` pnpm workspace (later stage). The runtime itself today keeps state in Restate and NATS only.
+Planned but not present yet: apphost's Postgres store — goose migrations, sqlc queries and the generated code under `apphost/store/postgres/` (plan 2026-12-26-apphost-r1 Task 3) — and the `web/` pnpm workspace (later stage). The runtime itself today keeps state in Restate and NATS only.
 
 ### Where each tool fits
 
@@ -151,22 +151,22 @@ Decided 2026-12-15: agent-runtime does **not** use `laenenai/iam` or Cedar. The 
 
 ## 3. Run modes
 
-Every server binary decides how cautious to be from one variable at start-up: `RUNTIME_ENV` — empty, `dev` and `development` mean development, `production` means production, and any other value is a **start-up error, not a silent fall back** (`cmd/runtime`, `cmd/apigw`, `cmd/artctl`; `cmd/bridge` accepts the same values, and its own error message names `production`, `development` or empty). A typo must not quietly disable the production checks. What production refuses or changes, per binary:
+`RUNTIME_ENV` decides how cautious to be at start-up: empty, `dev` and `development` mean development, `production` means production, and any other value is a **start-up error, not a silent fall back**. Who parses it, and how: `cmd/runtime`, `cmd/apigw` and `cmd/bridge` (its own error message names `production`, `development` or empty), the toolgw serve component, and `cmd/artctl` — but artctl only for `issuers apply`. All of these lower-case and trim, so `Production` counts. `internal/telemetry` instead compares the **raw** value, so a spelling the parsers above accept (`Production`, leading spaces) is development to telemetry and skips its production checks below — a code inconsistency the lead has been told about. `cmd/apphost` reads no `RUNTIME_ENV`: it has its own `--dev-lab`/`APPHOST_DEV_LAB` and `--production` flags. `cmd/agent-runtime` has no parser of its own, but its serve pipeline's telemetry reads the raw value like every telemetry caller. A typo must not quietly disable the production checks. What production refuses or changes, per binary:
 
 | Binary | Production refuses or changes |
 |---|---|
 | `cmd/runtime` | Refuses to start without the shared skill store's own NATS credentials (`SKILL_STORE_NATS_CREDS`; a user and password are refused), and without its caller key and registry. A skill store connection that can see the run-events stream is refused: it must be in the SKILLS account. (The OpenBao key manager is not a production-only rule: a runtime with no key manager can neither read nor write the workspace, so it refuses to start in development too.) |
-| `cmd/apigw` | Refuses to start without `OPERATORS_FILE` in which every operator pins a client certificate; without the TLS listener (`APIGW_TLS_CERT_FILE`, `APIGW_TLS_KEY_FILE`, `APIGW_CLIENT_CA_FILE`); without `TOOL_SIGNING_KEY_FILE` (the app-protocol signing key); without the gateway's caller key (`CALLER_SIGNING_KEY_FILE` or `CALLER_SIGNING_KEY_BAO`). The development loopback operator rule (below) is closed. |
+| `cmd/apigw` | Refuses to start without `OPERATORS_FILE` in which every operator pins a client certificate; without the TLS listener (`APIGW_TLS_CERT_FILE`, `APIGW_TLS_KEY_FILE`, `APIGW_CLIENT_CA_FILE`); without the app-protocol signing key when `ISSUERS_FILE` configures the app registry (`TOOL_SIGNING_KEY_FILE`, or `TOOL_SIGNING_KEY_BAO` from OpenBao); without the gateway's caller key (`CALLER_SIGNING_KEY_FILE` or `CALLER_SIGNING_KEY_BAO`). The development loopback operator rule (below) is closed. |
 | `cmd/bridge` | Refuses to start without the bridge caller key (`CALLER_SIGNING_KEY_BAO`, or a key file). A development bridge without one runs unsigned, and the runtime refuses every result it delivers. |
 | `cmd/artctl` | `issuers apply` shows a diff and requires `--confirm` for any removal; operator commands present the pinned certificate (`ARTCTL_CLIENT_CERT`, `ARTCTL_CLIENT_CERT_KEY`). |
-| `internal/telemetry` (every binary) | Refuses a plain-`http` `OTEL_EXPORTER_OTLP_ENDPOINT` that is not loopback; trace sampling defaults to 1.0 in development and 0.1 in production. |
+| `internal/telemetry` (runtime, apigw, bridge, sandboxd, toolsd, devissuer and the serve pipeline — apphost has none) | Refuses a plain-`http` `OTEL_EXPORTER_OTLP_ENDPOINT` that is not loopback; trace sampling defaults to 1.0 in development and 0.1 in production. Both checks compare the raw `RUNTIME_ENV` value, so a spelling the binaries above accept, such as `Production`, is development to telemetry. |
 | `internal/components/toolgw` | The toolgw serve component's own Production flag marks its OpenBao configuration production too, so static-token auth triggers the S-14 warning even when `RUNTIME_ENV` does not say production. |
 
-**OpenBao.** `internal/baoauth` (every OpenBao client) reads `OPENBAO_AUTH`: `token` or `kubernetes`, anything else is a start-up error. Static-token auth works everywhere, but in production it logs one warning naming security finding S-14; Kubernetes auth is the preferred configuration. `OPENBAO_CACERT`, when set, is the **only** trusted root for OpenBao TLS (system roots are not added). Mount names are configurable, so one OpenBao can serve several deployments: `OPENBAO_TRANSIT_MOUNT`, `OPENBAO_MODEL_KEYS_MOUNT`, `OPENBAO_RUNTIME_MOUNT`, `OPENBAO_TOOLGW_MOUNT`; for Kubernetes auth also `OPENBAO_K8S_MOUNT`, `OPENBAO_K8S_ROLE` and `OPENBAO_K8S_JWT_FILE`. Which identity reads what: the runtime's role wraps tenant keys in transit and reads per-app model keys and the tenancy tag, toolgw's role reads its provider secrets, and no app policy reaches either (`deploy/openbao/*.hcl`, [OpenBao runbook](../runbooks/openbao.md)).
+**OpenBao.** `internal/baoauth` (every OpenBao client) reads `OPENBAO_AUTH`: `token` or `kubernetes` — unset means `token`, and anything else is a start-up error. Static-token auth works everywhere; `baoauth.NewTokenSource` logs one warning naming security finding S-14 when the configuration is production, and that is the path the runtime's key manager, the serve components, the caller-key and tool-signing-key loaders and the sealed store take. Clients that adapt a raw token with `baoauth.StaticToken` never warn: `artctl tenancy-tag` (an operator `OPENBAO_TOKEN`), and the static-token shorthand in the keyring and model-keys constructors. Kubernetes auth is the preferred configuration. `OPENBAO_CACERT`, when set, is the **only** trusted root for OpenBao TLS (system roots are not added). Mount names are configurable, so one OpenBao can serve several deployments: `OPENBAO_TRANSIT_MOUNT`, `OPENBAO_MODEL_KEYS_MOUNT`, `OPENBAO_RUNTIME_MOUNT`, `OPENBAO_TOOLGW_MOUNT`; for Kubernetes auth also `OPENBAO_K8S_MOUNT`, `OPENBAO_K8S_ROLE` and `OPENBAO_K8S_JWT_FILE`. Which identity reads what: the runtime's role wraps tenant keys in transit and reads per-app model keys and the tenancy tag, toolgw's role reads its provider secrets, and no app policy reaches either (`deploy/openbao/*.hcl`, [OpenBao runbook](../runbooks/openbao.md)). The OpenBao-backed signing keys belong to the same story: when the file forms are unset, the gateway's and bridge's caller keys come from `CALLER_SIGNING_KEY_BAO` and the app-protocol signing key from `TOOL_SIGNING_KEY_BAO`, both OpenBao KV v2 secrets read through this authentication.
 
 **Development-only authentication.**
 
-- `DEV_AUTH` (gateway) widens one rule only: the local dev issuer's `APP_JWKS_URL` may be plain `http`. It never turns a token check off; a gateway without a verifier refuses every call.
+- `DEV_AUTH` (gateway) is a boolean: any `strconv.ParseBool` value; a malformed value is a start-up error. It is not refused in production and not restricted to loopback. It widens exactly one rule: the local dev issuer's `APP_JWKS_URL` may be plain `http`. It never turns a token check off — without `APP_JWKS_URL` and `APP_ISSUER` the gateway refuses to start, so the legacy run-token verifier is never absent. That verifier covers only the v1 run-token calls: the app protocol (signed objects plus the issuer's pinned certificate), the operator API (pinned operator certificates) and `/docs` (public) have their own rules whatever `DEV_AUTH` says.
 - The dev loopback operator rule: on a non-production gateway, a loopback caller presenting no certificate is the one unpinned operator (`deploy/dev/operators.yaml`), so `artctl control` on the same machine needs zero setup. Production closes the rule; the runbook is [operator access](../runbooks/operator-access.md).
 - `deploy/dev/issuers.yaml` carries the dev issuer entry (`name: dev`, no certificate pin); a production gateway refuses an entry without a pin.
 
@@ -176,13 +176,13 @@ Every server binary decides how cautious to be from one variable at start-up: `R
 
 | Component | What it does |
 |---|---|
-| `restate-ingress-guard` | The default-deny edge in front of the Restate ingress: the only process that may reach the ingress, forwarding exactly the registered public handler routes. Every other process reaches Restate through it. |
-| `restate-query-proxy` | Serves the Restate admin queries; it alone holds the Restate admin URL and credential. |
+| `restate-ingress-guard` | The default-deny edge in front of the Restate ingress, forwarding exactly the registered public handler routes. Today only the bridge routes through it: the dev stack deliberately starts `cmd/apigw` and `cmd/runtime` on the direct ingress (all of apigw's public calls use signed gates the guard would forward; the runtime resolves approval awakeables, which do not yet run inside Restate — both move to the guard when that path retires). |
+| `restate-query-proxy` | Serves the Restate admin queries; it alone holds the Restate admin URL and credential among the Go processes (`deploy/dev/register.sh` uses `RESTATE_ADMIN_URL` once to register the runtime endpoint with the dev Restate). |
 | `restate-exporter` | Exports paused-invocation metrics for telemetry; it knows only the restate-query-proxy's URL. |
 
 The toolgw component (`internal/components/toolgw`, the MCP tool gateway of [ADR 0002](../adr/0002-own-tool-gateway.md)) exists but is **not yet registered** in `cmd/agent-runtime`, and the dev stack does not start it either.
 
-`cmd/apphost` is the app-side binary of [ADR 0010](../adr/0010-apphost-app-side-binary.md): it hosts apps without their own backend (per-issuer skill registry plus the `SkillDelivery` server, R1) and never holds or proxies Kin credentials. R1 is lab and development only: `apphost serve` refuses to start without `--dev-lab` (or `APPHOST_DEV_LAB=true`), and `--production` is refused until R3.
+`cmd/apphost` is the app-side binary of [ADR 0010](../adr/0010-apphost-app-side-binary.md): it hosts apps without their own backend (per-issuer skill registry plus the `SkillDelivery` server, R1) and never holds or proxies Kin credentials. R1 Tasks 1, 2 and 4 are merged (the skeleton with settings and health, the domain types and the issuer-keyed store port with memstore, and the bundle object store with its hash-verified put and get); the Postgres store (Task 3), the admin listener, per-app virtual hosts and `SkillDelivery` are next. The running binary starts only its health listener today. R1 is lab and development only: `apphost serve` refuses to start without `--dev-lab` (or `APPHOST_DEV_LAB=true`), and `--production` is refused until R3.
 
 ### Where the runtime runs
 
@@ -190,7 +190,7 @@ The toolgw component (`internal/components/toolgw`, the MCP tool gateway of [ADR
 |---|---|
 | Local development | `mise run dev`: the compose stack in [`deploy/dev/compose.yaml`](../../deploy/dev/compose.yaml) — Restate 1.8.1, NATS 2.12.1, OpenBao, SeaweedFS, SearXNG, the notes MCP server, toolsd, agentgateway with gatewayctl, OpenObserve — plus the Go processes (the guard, proxy and exporter through `agent-runtime serve`). |
 | PN55 sandboxd lab | The unchanged Firecracker backend on the single-node KVM lab, synthetic content only: `deploy/k8s/sandboxd/`, the `scripts/lab-*.sh` scripts and the `cmd/sandboxd-lab` driver ([runbook](../runbooks/sandboxd-lab.md)). |
-| Production (planned) | The 12 sandbox nodes on Talos, run declaratively with OpenTofu ([infra design](../specs/2026-12-17-infra-design.md)). Nothing production runs yet. |
+| Production (planned) | The 12-node Talos cluster — 3 control-plane nodes, the rest split between platform and sandbox workers (a start: 3 platform, 6 sandbox), the sandbox workers on their own VLAN — run declaratively with OpenTofu ([infra design](../specs/2026-12-17-infra-design.md)). Nothing production runs yet; the PN55 lab is a single node. |
 
 ## 4. How the build is coordinated
 
