@@ -7,13 +7,15 @@ All three roles have a one-hour token TTL and a four-hour maximum TTL.
 
 ## Kubernetes auth
 
-Create one Kubernetes ServiceAccount per process identity in the runtime
-namespace (shown here as `agent-runtime`):
+The lab runs one Kubernetes ServiceAccount per process identity, in its
+namespace `agent-runtime-lab`: `runtime`, `apigw` and `toolgw`, declared
+in `deploy/k8s/agent-runtime-lab/serviceaccounts.yaml` (or created
+directly):
 
 ```sh
-kubectl -n agent-runtime create serviceaccount ar-runtime
-kubectl -n agent-runtime create serviceaccount ar-apigw
-kubectl -n agent-runtime create serviceaccount ar-toolgw
+kubectl -n agent-runtime-lab create serviceaccount runtime
+kubectl -n agent-runtime-lab create serviceaccount apigw
+kubectl -n agent-runtime-lab create serviceaccount toolgw
 ```
 
 OpenBao's own ServiceAccount must be allowed to review the projected runtime
@@ -42,16 +44,16 @@ Bind each role to exactly its ServiceAccount, namespace and policy:
 
 ```sh
 bao write auth/kubernetes-pn55/role/ar-runtime \
-  bound_service_account_names=ar-runtime \
-  bound_service_account_namespaces=agent-runtime \
+  bound_service_account_names=runtime \
+  bound_service_account_namespaces=agent-runtime-lab \
   policies=ar-runtime token_ttl=1h token_max_ttl=4h
 bao write auth/kubernetes-pn55/role/ar-apigw \
-  bound_service_account_names=ar-apigw \
-  bound_service_account_namespaces=agent-runtime \
+  bound_service_account_names=apigw \
+  bound_service_account_namespaces=agent-runtime-lab \
   policies=ar-apigw token_ttl=1h token_max_ttl=4h
 bao write auth/kubernetes-pn55/role/ar-toolgw \
-  bound_service_account_names=ar-toolgw \
-  bound_service_account_namespaces=agent-runtime \
+  bound_service_account_names=toolgw \
+  bound_service_account_namespaces=agent-runtime-lab \
   policies=ar-toolgw token_ttl=1h token_max_ttl=4h
 ```
 
@@ -73,11 +75,13 @@ sed -e 's/"toolgw\//"ar-toolgw\//g' \
 ```
 
 The apigw policy (`deploy/openbao/apigw-policy.hcl`) grants exactly the
-gateway's workspace envelope: mint and unwrap per-thread DEKs under
-`kek-agent-runtime-*` (`transit/datakey/plaintext` and `transit/decrypt`),
-create and update those transit keys on first use, and read the
-`destroyed-kek-agent-runtime-*` tombstones — no model-key or tenancy-tag
-access. The runtime policy reads the same tombstones
+gateway's three key-manager uses, all under `kek-agent-runtime-*`: mint
+and unwrap the per-thread workspace DEKs, unwrap the held-state run keys,
+and mint and unwrap the tenant and person command-journal DEKs
+(`transit/datakey/plaintext` and `transit/decrypt`), plus create and
+update of those transit keys on first use and the
+`destroyed-kek-agent-runtime-*` tombstone read — no model-key or
+tenancy-tag access. The runtime policy reads the same tombstones
 (`deploy/openbao/runtime-policy.hcl`).
 
 Mount each pod's projected ServiceAccount token at the normal Kubernetes path.
