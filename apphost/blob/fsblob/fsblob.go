@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -20,21 +21,39 @@ import (
 
 var errInvalidKey = errors.New("apphost/blob/fsblob: invalid key")
 
-// record notes one completed durability step. It is a no-op unless the test
-// seam is installed.
-func (s *Store) record(event string) {
-	if s.durability != nil {
-		s.durability(event)
+// ops are the filesystem operations of Put's durability protocol. Production
+// wires the real calls; the durability tests replace them with recording or
+// failing versions, so a Put that skips an operation, or ignores one's
+// failure, fails a test rather than a label the code reports about itself.
+type ops struct {
+	mkdir    func(dir string) error
+	syncFile func(file *os.File) error
+	syncDir  func(dir string) error
+}
+
+// rootMkdir creates one root-relative directory.
+func (s *Store) rootMkdir(dir string) error { return s.root.Mkdir(dir, 0o700) }
+
+// rootSyncFile fsyncs an open file.
+func (s *Store) rootSyncFile(file *os.File) error { return file.Sync() }
+
+// rootSyncDir opens one root-relative directory and fsyncs it.
+func (s *Store) rootSyncDir(dir string) error {
+	d, err := s.root.Open(dir)
+	if err != nil {
+		return err
 	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return err
+	}
+	return d.Close()
 }
 
 // Store is a blob.Store rooted at one directory.
 type Store struct {
 	root *os.Root
-	// durability records each durability step of a Put, in order, when
-	// non-nil. It is the seam the ordering test uses; production leaves it
-	// nil and the real syncs still run.
-	durability func(event string)
+	ops  ops
 }
 
 // New opens dir as the store's root. Objects never escape it: keys are
@@ -43,9 +62,18 @@ type Store struct {
 func New(dir string) (*Store, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, err
+		return nil, unavailable("open root")
 	}
-	return &Store{root: root}, nil
+	store := &Store{root: root}
+	store.ops = ops{mkdir: store.rootMkdir, syncFile: store.rootSyncFile, syncDir: store.rootSyncDir}
+	return store, nil
+}
+
+// unavailable reports a filesystem failure as ErrUnavailable and drops the
+// cause on purpose: os errors carry the storage path, which is an app key
+// and a digest, not diagnostics.
+func unavailable(op string) error {
+	return fmt.Errorf("apphost/blob/fsblob: %s: %w", op, blob.ErrUnavailable)
 }
 
 // Put stores data under k unless an object is already there: the first
@@ -66,7 +94,7 @@ func (s *Store) Put(_ context.Context, k blob.Key, data []byte) error {
 		return nil // first writer wins
 	}
 	if !errors.Is(statErr, fs.ErrNotExist) {
-		return statErr
+		return unavailable("stat object")
 	}
 	if err := s.mkdirAllSynced(path.Dir(name)); err != nil {
 		return err
@@ -85,33 +113,17 @@ func (s *Store) mkdirAllSynced(dir string) error {
 	prefix := ""
 	for _, component := range strings.Split(dir, "/") {
 		prefix = path.Join(prefix, component)
-		if err := s.root.Mkdir(prefix, 0o700); err != nil {
+		if err := s.ops.mkdir(prefix); err != nil {
 			if !errors.Is(err, fs.ErrExist) {
-				return err
+				return unavailable("make directory")
 			}
 			continue // already present: nothing was created, nothing to sync
 		}
-		s.record("mkdir")
-		if err := s.syncDir(path.Dir(prefix)); err != nil {
-			return err
+		if err := s.ops.syncDir(path.Dir(prefix)); err != nil {
+			return unavailable("sync directory")
 		}
-		s.record("sync-parent")
 	}
 	return nil
-}
-
-// syncDir fsyncs one root-relative directory, so its entries survive a power
-// loss.
-func (s *Store) syncDir(dir string) error {
-	d, err := s.root.Open(dir)
-	if err != nil {
-		return err
-	}
-	if err := d.Sync(); err != nil {
-		_ = d.Close()
-		return err
-	}
-	return d.Close()
 }
 
 // writeDurable writes data under a fresh temporary name and moves it into
@@ -129,35 +141,32 @@ func (s *Store) writeDurable(name string, data []byte) error {
 			continue
 		}
 		if err != nil {
-			return err
+			return unavailable("create object")
 		}
 		if _, err := file.Write(data); err != nil {
 			_ = file.Close()
 			_ = s.root.Remove(tmp)
-			return err
+			return unavailable("write object")
 		}
-		if err := file.Sync(); err != nil {
+		if err := s.ops.syncFile(file); err != nil {
 			_ = file.Close()
 			_ = s.root.Remove(tmp)
-			return err
+			return unavailable("sync object")
 		}
-		s.record("sync-file")
 		if err := file.Close(); err != nil {
 			_ = s.root.Remove(tmp)
-			return err
+			return unavailable("close object")
 		}
 		if err := s.root.Rename(tmp, name); err != nil {
 			_ = s.root.Remove(tmp)
-			return err
+			return unavailable("rename object")
 		}
-		s.record("rename")
-		if err := s.syncDir(path.Dir(name)); err != nil {
+		if err := s.ops.syncDir(path.Dir(name)); err != nil {
 			// The object is in place and content-addressed, so only its
 			// durability is unknown; the next Put of this key keeps it (first
 			// writer wins). Report the failure and leave the object.
-			return err
+			return unavailable("sync directory")
 		}
-		s.record("sync-dir")
 		return nil
 	}
 	return errors.New("apphost/blob/fsblob: no free temporary object name")
@@ -174,12 +183,12 @@ func (s *Store) Get(_ context.Context, k blob.Key) ([]byte, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, blob.ErrNotFound
 		}
-		return nil, err
+		return nil, unavailable("open object")
 	}
 	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, blob.MaxBundleBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, unavailable("read object")
 	}
 	if len(data) > blob.MaxBundleBytes {
 		return nil, blob.ErrTooLarge
@@ -189,6 +198,8 @@ func (s *Store) Get(_ context.Context, k blob.Key) ([]byte, error) {
 
 // Ping reports that the root is still open.
 func (s *Store) Ping(context.Context) error {
-	_, err := s.root.Stat(".")
-	return err
+	if _, err := s.root.Stat("."); err != nil {
+		return unavailable("stat root")
+	}
+	return nil
 }
