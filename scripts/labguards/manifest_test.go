@@ -179,12 +179,12 @@ func TestManifestGuardFailsOnEveryMutation(t *testing.T) {
 		{
 			name:     "init container image not digest-pinned",
 			rendered: mutate("zot.home.laenen.ai/agent-runtime/sandboxd-images@sha256:1111111111111111111111111111111111111111111111111111111111111111", "zot.home.laenen.ai/agent-runtime/sandboxd-images:latest"),
-			want:     `initContainers/guest-images image is not digest-pinned: "zot.home.laenen.ai/agent-runtime/sandboxd-images:latest"`,
+			want:     "initContainers/guest-images image is not digest-pinned",
 		},
 		{
 			name:     "container image not digest-pinned",
 			rendered: mutate("zot.home.laenen.ai/agent-runtime/sandboxd@sha256:2222222222222222222222222222222222222222222222222222222222222222", "zot.home.laenen.ai/agent-runtime/sandboxd:latest"),
-			want:     `containers/sandboxd image is not digest-pinned: "zot.home.laenen.ai/agent-runtime/sandboxd:latest"`,
+			want:     "containers/sandboxd image is not digest-pinned",
 		},
 		{
 			name:     "namespace object renamed",
@@ -199,12 +199,12 @@ func TestManifestGuardFailsOnEveryMutation(t *testing.T) {
 		{
 			name:     "rendered namespace wrong",
 			rendered: mutate("namespace: sandboxd-lab\nspec:", "namespace: sandboxd-lab-x\nspec:"),
-			want:     `rendered: Service/nats has namespace "sandboxd-lab-x", want sandboxd-lab in the raw and rendered forms`,
+			want:     "rendered: Service/nats has a namespace other than sandboxd-lab, which the raw and rendered forms must both pin",
 		},
 		{
 			name:     "rendered namespace deleted",
 			rendered: mutate("namespace: sandboxd-lab\nspec:", "spec:"),
-			want:     "rendered: Service/nats has namespace nil, want sandboxd-lab in the raw and rendered forms",
+			want:     "rendered: Service/nats has a namespace other than sandboxd-lab, which the raw and rendered forms must both pin",
 		},
 		{
 			name: "raw namespace deleted",
@@ -217,7 +217,7 @@ spec:
   clusterIP: None
 `,
 			}),
-			want: "service.yaml: Service/nats has namespace nil, want sandboxd-lab in the raw and rendered forms",
+			want: "service.yaml: Service/nats has a namespace other than sandboxd-lab, which the raw and rendered forms must both pin",
 		},
 		{
 			name: "raw namespace wrong",
@@ -231,7 +231,7 @@ spec:
   clusterIP: None
 `,
 			}),
-			want: `service.yaml: Service/nats has namespace "elsewhere", want sandboxd-lab in the raw and rendered forms`,
+			want: "service.yaml: Service/nats has a namespace other than sandboxd-lab, which the raw and rendered forms must both pin",
 		},
 		{
 			name: "kustomization resource is not a raw YAML file",

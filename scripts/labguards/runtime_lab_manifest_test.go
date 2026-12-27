@@ -423,7 +423,7 @@ resources:
 			raw: runtimeLabTree(map[string]string{
 				"kustomization.yaml": "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nnamespace: default\nresources:\n  - serviceaccounts.yaml\n",
 			}),
-			want: `names namespace "default", which is not on the lab namespace allow-list`,
+			want: `names a namespace that is not on the lab namespace allow-list`,
 		},
 		{
 			name:     "raw object in a foreign namespace",
@@ -431,32 +431,32 @@ resources:
 			raw: runtimeLabTree(map[string]string{
 				"serviceaccounts.yaml": "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: runtime\n  namespace: sandboxd-lab\n",
 			}),
-			want: `serviceaccounts.yaml: ServiceAccount/runtime has namespace "sandboxd-lab", want agent-runtime-lab in the raw and rendered forms`,
+			want: `serviceaccounts.yaml: ServiceAccount/runtime has a namespace other than agent-runtime-lab, which the raw and rendered forms must both pin`,
 		},
 		{
 			name:     "secret reference outside the allow-list",
 			rendered: mutateRuntimeLab("name: nats-accounts\n                  key: NATS_RUNTIME_PASSWORD", "name: nats-tls\n                  key: ca.pem"),
-			want:     `references Secret "nats-tls", which is not on the agent-runtime-lab reference allow-list`,
+			want:     `Deployment/runtime container/runtime env/NATS_PASSWORD references a Secret that is not on the agent-runtime-lab reference allow-list`,
 		},
 		{
 			name:     "homelab credential Secret referenced as a volume",
 			rendered: mutateRuntimeLab("secretName: caller-keys-runtime", "secretName: openobserve-otlp"),
-			want:     `references Secret "openobserve-otlp" as a volume; the agent-runtime-lab policy allows it only as an env reference`,
+			want:     `Deployment/runtime volume/caller-keys references an env-only Secret as a volume; the agent-runtime-lab policy allows it only as an env reference`,
 		},
 		{
 			name:     "secret reference from the other lab's inventory",
 			rendered: mutateRuntimeLab("secretName: caller-keys-runtime", "secretName: nats-jetstream"),
-			want:     `references Secret "nats-jetstream", which is not on the agent-runtime-lab reference allow-list`,
+			want:     `Deployment/runtime volume/caller-keys references a Secret that is not on the agent-runtime-lab reference allow-list`,
 		},
 		{
 			name:     "configMap reference outside the allow-list",
 			rendered: mutateRuntimeLab("          configMap:\n            name: openbao-ca", "          configMap:\n            name: nats-config"),
-			want:     `references ConfigMap "nats-config", which is not on the agent-runtime-lab reference allow-list`,
+			want:     `Deployment/runtime volume/openbao-ca references a ConfigMap that is not on the agent-runtime-lab reference allow-list`,
 		},
 		{
 			name:     "envFrom secret outside the allow-list",
 			rendered: mutateRuntimeLab("name: litellm-config", "name: sandboxd-lab/openobserve-otlp"),
-			want:     `references Secret "sandboxd-lab/openobserve-otlp", which is not on the agent-runtime-lab reference allow-list`,
+			want:     `Deployment/runtime container/runtime envFrom references a Secret that is not on the agent-runtime-lab reference allow-list`,
 		},
 		{
 			name:     "OPENBAO_TOKEN as an env name",
@@ -475,14 +475,14 @@ resources:
 				"runtime-deployment.yaml": strings.Replace(runtimeLabRaw["runtime-deployment.yaml"],
 					"image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0", "image: zot.home.laenen.ai/agent-runtime/runtime:latest", 1),
 			}),
-			want: `runtime-deployment.yaml: Deployment/runtime container/runtime image uses the floating :latest tag: "zot.home.laenen.ai/agent-runtime/runtime:latest"`,
+			want: `runtime-deployment.yaml: Deployment/runtime container/runtime image uses the floating :latest tag`,
 		},
 		{
 			name: "rendered image without a digest pin",
 			rendered: mutateRuntimeLab(
 				"      containers:\n        - name: runtime\n          image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0@sha256:4444444444444444444444444444444444444444444444444444444444444444",
 				"      containers:\n        - name: runtime\n          image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0"),
-			want: `containers/runtime image is not digest-pinned: "zot.home.laenen.ai/agent-runtime/runtime:lab-r0"`,
+			want: `Deployment/runtime containers/runtime image is not digest-pinned`,
 		},
 		{
 			name:     "service account outside the fixed set",
@@ -507,14 +507,14 @@ resources:
 			rendered: mutateRuntimeLab(
 				"      volumes:\n",
 				"      ephemeralContainers:\n        - name: debug\n          env:\n            - name: DEBUG_HEADERS\n              valueFrom:\n                secretKeyRef:\n                  name: nats-jetstream\n                  key: ca.pem\n      volumes:\n"),
-			want: `Deployment/runtime container/debug references Secret "nats-jetstream", which is not on the agent-runtime-lab reference allow-list`,
+			want: `Deployment/runtime container/debug env/DEBUG_HEADERS references a Secret that is not on the agent-runtime-lab reference allow-list`,
 		},
 		{
 			name: "image in an ephemeral container without a digest pin",
 			rendered: mutateRuntimeLab(
 				"      volumes:\n",
 				"      ephemeralContainers:\n        - name: debug\n          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0\n      volumes:\n"),
-			want: `Deployment/runtime ephemeralContainers/debug image is not digest-pinned: "zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0"`,
+			want: `Deployment/runtime ephemeralContainers/debug image is not digest-pinned`,
 		},
 		{
 			name:     "image in an ephemeral container with a floating :latest tag in a raw manifest",
@@ -524,7 +524,7 @@ resources:
 					"                  key: NATS_RUNTIME_PASSWORD\n",
 					"                  key: NATS_RUNTIME_PASSWORD\n      ephemeralContainers:\n        - name: debug\n          image: zot.home.laenen.ai/agent-runtime/lab-ops:latest\n", 1),
 			}),
-			want: `runtime-deployment.yaml: Deployment/runtime container/debug image uses the floating :latest tag: "zot.home.laenen.ai/agent-runtime/lab-ops:latest"`,
+			want: `runtime-deployment.yaml: Deployment/runtime container/debug image uses the floating :latest tag`,
 		},
 		{
 			name: "rendered Service sets the deprecated spec.loadBalancerIP",
@@ -809,6 +809,30 @@ func TestRuntimeLabGuardNeverEchoesFoundValues(t *testing.T) {
 			name:     "canary as the rendered apigw ServiceAccount",
 			rendered: mutateRuntimeLab("      serviceAccountName: apigw\n", "      serviceAccountName: "+foundValueCanary+"\n"),
 			want:     `rendered: Deployment/apigw runs under a serviceAccountName other than "apigw"`,
+		},
+		{
+			name:     "canary as the referenced Secret of a rendered env entry",
+			rendered: mutateRuntimeLab("name: nats-accounts\n                  key: NATS_RUNTIME_PASSWORD", "name: "+foundValueCanary+"\n                  key: NATS_RUNTIME_PASSWORD"),
+			want:     `Deployment/runtime container/runtime env/NATS_PASSWORD references a Secret that is not on the agent-runtime-lab reference allow-list`,
+		},
+		{
+			name:     "canary as the namespace of a rendered object",
+			rendered: mutateRuntimeLab("kind: Service\nmetadata:\n  name: restate\n  namespace: agent-runtime-lab\n", "kind: Service\nmetadata:\n  name: restate\n  namespace: "+foundValueCanary+"\n"),
+			want:     `rendered: Service/restate has a namespace other than agent-runtime-lab, which the raw and rendered forms must both pin`,
+		},
+		{
+			name:     "canary as a rendered image without a digest pin",
+			rendered: mutateRuntimeLab("zot.home.laenen.ai/agent-runtime/runtime:lab-r0@sha256:4444444444444444444444444444444444444444444444444444444444444444", "zot.home.laenen.ai/agent-runtime/"+foundValueCanary+":lab-r0"),
+			want:     `Deployment/runtime initContainers/stage-keys image is not digest-pinned`,
+		},
+		{
+			name:     "canary as a raw floating :latest image",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"runtime-deployment.yaml": strings.Replace(runtimeLabRaw["runtime-deployment.yaml"],
+					"image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0", "image: zot.home.laenen.ai/agent-runtime/"+foundValueCanary+":latest", 1),
+			}),
+			want: `runtime-deployment.yaml: Deployment/runtime container/runtime image uses the floating :latest tag`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

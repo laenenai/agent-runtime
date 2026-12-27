@@ -232,7 +232,7 @@ func checkManifest(renderedPath, manifestDir string) error {
 	}
 	policy, allowedNamespace := labPolicies[ns]
 	if !allowedNamespace {
-		g.fail("the kustomization in %s names namespace %s, which is not on the lab namespace allow-list", manifestDir, inspectValue(ns))
+		g.fail("the kustomization in %s names a namespace that is not on the lab namespace allow-list", manifestDir)
 	}
 
 	rendered, err := loadDocuments(renderedPath)
@@ -398,7 +398,10 @@ func auditNamespaces(g *guard, objects []map[string]any, source, ns string, poli
 			g.fail("%s is not an approved namespaced object", label)
 		default:
 			if namespace := namespaceOf(object); namespace != ns {
-				g.fail("%s has namespace %s, want %s in the raw and rendered forms", label, inspectValue(namespace), ns)
+				// No found value is echoed: an object may name any
+				// namespace, and the violation states only the one
+				// every shipped object must pin.
+				g.fail("%s has a namespace other than %s, which the raw and rendered forms must both pin", label, ns)
 			}
 		}
 	}
@@ -625,7 +628,10 @@ func auditOpenBaoLogin(g *guard, object map[string]any, source, ns string, polic
 // the policy's allow-lists, so a manifest can never reach an object outside
 // its own inventory (in particular another namespace's Secrets). Ephemeral
 // containers are audited exactly like the built-in ones: a debug sidecar can
-// mount a foreign Secret as easily as an init container can.
+// mount a foreign Secret as easily as an init container can. Violations name
+// the referencing object, container and env var, never the name that was
+// found: a reference name is as able to carry a pasted credential as a value
+// is.
 func auditReferences(g *guard, object map[string]any, ns string, policy labPolicy) {
 	if policy.referenceableSecrets == nil && policy.referenceableConfigMaps == nil && policy.envOnlySecrets == nil {
 		return
@@ -653,9 +659,10 @@ func auditReferences(g *guard, object map[string]any, ns string, policy labPolic
 				if valueFrom == nil {
 					continue
 				}
-				checkSecretRef(g, valueFrom["secretKeyRef"], policy, true, label, ns)
+				envLabel := label + " env/" + scalarString(entry["name"])
+				checkSecretRef(g, valueFrom["secretKeyRef"], policy, true, envLabel, ns)
 				checkRefName(g, valueFrom["configMapKeyRef"], "ConfigMap",
-					policy.referenceableConfigMaps, label, ns)
+					policy.referenceableConfigMaps, envLabel, ns)
 			}
 			envFrom, _ := container["envFrom"].([]any)
 			for _, item := range envFrom {
@@ -663,9 +670,9 @@ func auditReferences(g *guard, object map[string]any, ns string, policy labPolic
 				if !ok {
 					continue
 				}
-				checkSecretRef(g, entry["secretRef"], policy, true, label, ns)
+				checkSecretRef(g, entry["secretRef"], policy, true, label+" envFrom", ns)
 				checkRefName(g, entry["configMapRef"], "ConfigMap",
-					policy.referenceableConfigMaps, label, ns)
+					policy.referenceableConfigMaps, label+" envFrom", ns)
 			}
 		}
 	}
@@ -722,20 +729,21 @@ func checkSecretRef(g *guard, ref any, policy labPolicy, asEnv bool, label, ns s
 // checkSecretName checks one Secret name against the policy's allow-lists.
 // An env-only name reached as a volume or projected source gets its own
 // message; a missing name fails closed: an unnamed reference is not
-// referenceable.
+// referenceable. The name that was found is never echoed.
 func checkSecretName(g *guard, name string, policy labPolicy, asEnv bool, label, ns string) {
 	if policy.secretAllowed(name, asEnv) {
 		return
 	}
 	if policy.envOnlySecrets[name] {
-		g.fail("%s references Secret %q as a volume; the %s policy allows it only as an env reference", label, name, ns)
+		g.fail("%s references an env-only Secret as a volume; the %s policy allows it only as an env reference", label, ns)
 		return
 	}
-	g.fail("%s references Secret %q, which is not on the %s reference allow-list", label, name, ns)
+	g.fail("%s references a Secret that is not on the %s reference allow-list", label, ns)
 }
 
 // checkRefName checks one {name: ...} reference against the allow-list. A
-// missing name fails closed: an unnamed reference is not referenceable.
+// missing name fails closed: an unnamed reference is not referenceable, and
+// the name that was found is never echoed.
 func checkRefName(g *guard, ref any, kind string, allowed map[string]bool, label, ns string) {
 	reference, ok := ref.(map[string]any)
 	if !ok {
@@ -743,7 +751,7 @@ func checkRefName(g *guard, ref any, kind string, allowed map[string]bool, label
 	}
 	name := scalarString(reference["name"])
 	if !allowed[name] {
-		g.fail("%s references %s %q, which is not on the %s reference allow-list", label, kind, name, ns)
+		g.fail("%s references a %s that is not on the %s reference allow-list", label, kind, ns)
 	}
 }
 
@@ -834,9 +842,11 @@ func auditLatestTags(g *guard, objects []map[string]any, source string) {
 				}
 				image := scalarString(container["image"])
 				if strings.HasSuffix(image, ":latest") {
-					g.fail("%s: %s/%s container/%s image uses the floating :latest tag: %s",
+					// The container is named; the image text itself is
+					// a found value and is never echoed.
+					g.fail("%s: %s/%s container/%s image uses the floating :latest tag",
 						source, scalarString(object["kind"]), objectName(object),
-						scalarString(container["name"]), strconv.Quote(image))
+						scalarString(container["name"]))
 				}
 			}
 		}
@@ -902,8 +912,10 @@ func auditImages(g *guard, objects []map[string]any) {
 				}
 				image := scalarString(container["image"])
 				if !digestPinRE.MatchString(image) {
-					g.fail("%s/%s %s/%s image is not digest-pinned: %s",
-						scalarString(object["kind"]), objectName(object), group, scalarString(container["name"]), strconv.Quote(image))
+					// The container is named; the image text itself
+					// is a found value and is never echoed.
+					g.fail("%s/%s %s/%s image is not digest-pinned",
+						scalarString(object["kind"]), objectName(object), group, scalarString(container["name"]))
 				}
 			}
 		}
@@ -1034,19 +1046,6 @@ func scalarString(value any) string {
 		return ""
 	case string:
 		return typed
-	default:
-		return fmt.Sprintf("%v", typed)
-	}
-}
-
-// inspectValue quotes a scalar the way the guard's messages always have:
-// null as nil, strings in quotes.
-func inspectValue(value any) string {
-	switch typed := value.(type) {
-	case nil:
-		return "nil"
-	case string:
-		return strconv.Quote(typed)
 	default:
 		return fmt.Sprintf("%v", typed)
 	}
