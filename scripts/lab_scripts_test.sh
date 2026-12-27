@@ -216,15 +216,16 @@ for text in \
   require_literal "$runtime_lab_dir/apigw-lb-ip.patch.yaml" "$text"
 done
 
+# The builder is scripts/lab-build-push.sh's, and this script uses it strictly
+# read-only: no Namespace apply, no buildx create/rm, no --bootstrap.
 for text in \
   'lab_timeout_init' \
   '--builder pn55-lab' \
   '--platform linux/amd64' \
   'image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c' \
-  'namespace=sandboxd-lab,replicas=1,rootless=false,nodeselector=kin.sandbox=true,requests.cpu=500m,requests.memory=2Gi,limits.cpu=4,limits.memory=8Gi' \
-  '--buildkitd-config deploy/k8s/sandboxd/buildkitd.toml' \
+  'docker buildx inspect pn55-lab' \
+  'run scripts/lab-build-push.sh first (it owns the builder)' \
   'get deployment pn55-lab0 -o json' \
-  'applied-buildkit-config.sha256' \
   '--target runtime-image' \
   '--target apigw-image' \
   '--target toolsd-image' \
@@ -242,7 +243,8 @@ for text in \
   '--push'; do
   require_literal "$runtime_build" "$text"
 done
-for text in 'heavy-lock.sh' 'heavy_acquire' 'docker push' '--load' 'docker pull' '--from-literal'; do
+for text in 'heavy-lock.sh' 'heavy_acquire' 'docker push' '--load' 'docker pull' '--from-literal' \
+  'apply -f deploy/k8s/sandboxd/namespace.yaml' 'buildx create' 'buildx rm' '--bootstrap'; do
   forbid_literal "$runtime_build" "$text"
 done
 

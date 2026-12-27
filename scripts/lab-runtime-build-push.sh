@@ -3,7 +3,9 @@
 # shared pn55-lab BuildKit builder, push them to Zot, and pin their digests in
 # deploy/k8s/agent-runtime-lab/kustomization.yaml. The Mac only prepares
 # verified input artifacts; it never runs an emulated binary or takes the
-# heavy slot for a cluster build or network wait.
+# heavy slot for a cluster build or network wait. The builder itself belongs
+# to scripts/lab-build-push.sh: this script never creates, reconfigures or
+# bootstraps it, and refuses when it is not there and ready.
 #
 # Images: the four server images (runtime, apigw, toolsd, toolgw), the lab-ops
 # image (artctl + curl for the one-shot Jobs) and the republished pinned
@@ -41,32 +43,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# The shared builder and its namespace are reconciled exactly the way
-# scripts/lab-build-push.sh does; both scripts stamp the same signature so the
-# builder configuration can never drift between them.
-lab_run 60s "${kube[@]}" apply -f deploy/k8s/sandboxd/namespace.yaml
+# The shared builder and its namespace are owned by scripts/lab-build-push.sh.
+# This script uses them strictly read-only: no Namespace apply, no buildx
+# create/rm, no bootstrap. It takes the builder as it stands and refuses when
+# it is missing, not the required rootful amd64 node configuration, or not
+# ready — the owner script is the only thing that may (re)build it.
+if ! lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx inspect pn55-lab >/dev/null 2>&1; then
+  echo 'lab runtime build: run scripts/lab-build-push.sh first (it owns the builder)' >&2
+  exit 1
+fi
 buildkit_image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-config_signature="$(sha256sum deploy/k8s/sandboxd/buildkitd.toml | awk '{print $1}')"
-buildx_stamp="$work/applied-buildkit-config.sha256"
-applied_signature=""
-if [ -f "$buildx_stamp" ]; then
-  applied_signature="$(cat "$buildx_stamp")"
-fi
-if [ "$applied_signature" != "$config_signature" ] || \
-  ! lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx inspect pn55-lab --bootstrap >/dev/null 2>&1; then
-  lab_run 60s env KUBECONFIG="$KUBECONFIG" docker buildx rm --force pn55-lab >/dev/null 2>&1 || true
-  # buildx 0.38.1 picks the rootless image whenever the rootless key exists,
-  # even when its value is false, unless image is explicitly set.
-  lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx create \
-    --name pn55-lab \
-    --driver kubernetes \
-    --buildkitd-config deploy/k8s/sandboxd/buildkitd.toml --bootstrap \
-    --driver-opt "image=$buildkit_image" \
-    --driver-opt namespace=sandboxd-lab,replicas=1,rootless=false,nodeselector=kin.sandbox=true,requests.cpu=500m,requests.memory=2Gi,limits.cpu=4,limits.memory=8Gi
-fi
 lab_run 30s "${kube[@]}" -n sandboxd-lab get deployment pn55-lab0 -o json > "$work/meta/buildkit.json"
 jq -e --arg image "$buildkit_image" '
   .spec.replicas == 1 and
+  .status.readyReplicas == 1 and
   .spec.template.spec.nodeSelector["kin.sandbox"] == "true" and
   (.spec.template.spec.containers | length == 1) and
   .spec.template.spec.containers[0].image == $image and
@@ -76,10 +66,9 @@ jq -e --arg image "$buildkit_image" '
   .spec.template.spec.containers[0].resources.limits.cpu == "4" and
   .spec.template.spec.containers[0].resources.limits.memory == "8Gi"
 ' "$work/meta/buildkit.json" >/dev/null || {
-  echo 'lab runtime build: pn55-lab builder does not match the required rootful amd64 node configuration' >&2
+  echo 'lab runtime build: run scripts/lab-build-push.sh first (it owns the builder)' >&2
   exit 1
 }
-printf '%s\n' "$config_signature" > "$buildx_stamp"
 
 # Credentials are supplied only when pushing begins, through stdin, and are
 # removed from the local Docker configuration on every exit path.
