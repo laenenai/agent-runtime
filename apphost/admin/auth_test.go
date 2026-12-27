@@ -128,6 +128,20 @@ func TestExpiredPinnedCertRefused(t *testing.T) {
 	}
 }
 
+func TestNotYetValidPinnedCertRefused(t *testing.T) {
+	early, pin := apphosttest.NewNotYetValidClientCert(t)
+	cfg, _ := newTestConfig(pin)
+	server := newAdminTLSServer(t, cfg)
+	client := adminTLSClient(t, server, &early, tls.VersionTLS13)
+	body, status, err := postAdminTLS(t, client, server.URL+whoamiPath)
+	if err != nil {
+		t.Fatalf("request with not-yet-valid pinned certificate: %v", err)
+	}
+	if status != http.StatusUnauthorized || body != `{"code":"unauthenticated"}` {
+		t.Errorf("not-yet-valid response = %d %q, want 401 unauthenticated", status, body)
+	}
+}
+
 func TestPinComparedOnLeafSHA256(t *testing.T) {
 	pinned, pin := apphosttest.NewClientCert(t)
 	other, otherPin := apphosttest.NewClientCert(t)
