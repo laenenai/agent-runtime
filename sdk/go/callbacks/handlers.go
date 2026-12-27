@@ -47,7 +47,16 @@ func (h *capabilityHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.refuse(w, r)
 		return
 	}
-	claims, err := h.verifier.verify(r.Context(), raw, expect.kind, h.audience, expect.scope, expect.actKind)
+	// Call tokens go through the exported VerifyCall, the same
+	// implementation an app-side listener uses, so one token is judged one
+	// way everywhere (agent-runtime lead, answer 2).
+	var claims Claims
+	var err error
+	if expect.kind == kindCall {
+		claims, err = h.verifier.VerifyCall(r.Context(), raw, h.audience, expect.scope, expect.actKind)
+	} else {
+		claims, err = h.verifier.verify(r.Context(), raw, expect.kind, h.audience, expect.scope, expect.actKind)
+	}
 	if err != nil {
 		h.refuse(w, r)
 		return

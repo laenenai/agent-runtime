@@ -113,6 +113,17 @@ const (
 	kindSyncCall
 )
 
+// VerifyCall verifies a runtime-call+jwt for one audience, scope and act
+// kind against the deployment's pinned, cached JWKS, exactly as the
+// capability handlers do; every refusal is one opaque error that names no
+// token, key, URL or claim value. Verifying the token is not the caller's
+// whole job: the caller must still do its own app-state checks (contract
+// §2.10) — visibility, stops, the live decision — before serving anything on
+// the strength of the returned claims.
+func (v *Verifier) VerifyCall(ctx context.Context, raw, audience, scope, actKind string) (Claims, error) {
+	return v.verify(ctx, raw, kindCall, audience, scope, actKind)
+}
+
 func (v *Verifier) verify(ctx context.Context, raw string, kind tokenKind, audience, scope, actKind string) (Claims, error) {
 	if v == nil || len(raw) == 0 || len(raw) > core.MaxTokenBytes {
 		return Claims{}, errBadCallToken
