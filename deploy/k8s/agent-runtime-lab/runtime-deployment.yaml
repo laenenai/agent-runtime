@@ -205,11 +205,16 @@ spec:
               value: ar-model-keys
             - name: OPENBAO_RUNTIME_MOUNT
               value: ar-runtime
-            # TODO(observability): OTLP stays disabled. The only header
-            # source is a Flux-owned Secret in the sandboxd-lab namespace,
-            # which this namespace must not reference; until the homelab
-            # issues this lab its own OTLP credentials, no OTEL_* variable
-            # is set here.
+          # OTLP: the endpoint and the auth headers come from the homelab-
+          # owned openobserve-otlp Secret (Flux), consumed whole through
+          # envFrom and never created or patched here. The headers are never
+          # printed. optional keeps this rollout independent of the Flux
+          # reconcile; while the Secret is absent telemetry silently stays
+          # off, which is the pre-OTLP behavior.
+          envFrom:
+            - secretRef:
+                name: openobserve-otlp
+                optional: true
           ports:
             - name: restate
               containerPort: 9080

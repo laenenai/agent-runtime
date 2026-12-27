@@ -65,6 +65,12 @@ spec:
               value: http://runtime:9080/.well-known/jwks.json
             - name: TOOLSD_AUDIENCE
               value: toolsd
+          # OTLP: the same homelab-owned openobserve-otlp Secret the runtime
+          # consumes, whole through envFrom (see runtime-deployment.yaml).
+          envFrom:
+            - secretRef:
+                name: openobserve-otlp
+                optional: true
           ports:
             - name: mcp
               containerPort: 13002

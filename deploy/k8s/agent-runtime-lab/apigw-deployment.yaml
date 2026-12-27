@@ -182,8 +182,14 @@ spec:
               value: /etc/agent-runtime/openbao/ca.crt
             - name: OPENBAO_TRANSIT_MOUNT
               value: ar-transit
-            # TODO(observability): OTLP stays disabled; see
-            # runtime-deployment.yaml.
+          # OTLP: the same homelab-owned openobserve-otlp Secret the runtime
+          # consumes, whole through envFrom (see runtime-deployment.yaml).
+          # The service name is set by the process itself (telemetry sets
+          # service.name per component); the headers are never printed.
+          envFrom:
+            - secretRef:
+                name: openobserve-otlp
+                optional: true
           ports:
             - name: https
               containerPort: 8088

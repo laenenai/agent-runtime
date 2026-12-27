@@ -84,6 +84,9 @@ spec:
           envFrom:
             - secretRef:
                 name: litellm-config
+            - secretRef:
+                name: openobserve-otlp
+              optional: true
           volumeMounts:
             - name: openbao-ca
               mountPath: /etc/agent-runtime/openbao
@@ -279,8 +282,13 @@ resources:
 		},
 		{
 			name:     "secret reference outside the allow-list",
-			rendered: mutateRuntimeLab("name: nats-accounts\n                  key: NATS_RUNTIME_PASSWORD", "name: openobserve-otlp\n                  key: OTEL_EXPORTER_OTLP_HEADERS"),
-			want:     `references Secret "openobserve-otlp", which is not on the agent-runtime-lab reference allow-list`,
+			rendered: mutateRuntimeLab("name: nats-accounts\n                  key: NATS_RUNTIME_PASSWORD", "name: nats-tls\n                  key: ca.pem"),
+			want:     `references Secret "nats-tls", which is not on the agent-runtime-lab reference allow-list`,
+		},
+		{
+			name:     "homelab credential Secret referenced as a volume",
+			rendered: mutateRuntimeLab("secretName: caller-keys-runtime", "secretName: openobserve-otlp"),
+			want:     `references Secret "openobserve-otlp" as a volume; the agent-runtime-lab policy allows it only as an env reference`,
 		},
 		{
 			name:     "secret reference from the other lab's inventory",
@@ -382,6 +390,20 @@ resources:
 				t.Fatalf("checkManifest = %q, want a violation containing %q", err.Error(), tc.want)
 			}
 		})
+	}
+}
+
+// TestRuntimeLabGuardAcceptsOpenobserveOTLP pins the one homelab-owned
+// credential Secret this set may consume — openobserve-otlp — and the form
+// it may be consumed in: an env entry or an envFrom block passes, while the
+// mutation case above refuses the same name as a volume.
+func TestRuntimeLabGuardAcceptsOpenobserveOTLP(t *testing.T) {
+	t.Parallel()
+	rendered := mutateRuntimeLab("name: nats-accounts\n                  key: NATS_RUNTIME_PASSWORD",
+		"name: openobserve-otlp\n                  key: OTEL_EXPORTER_OTLP_HEADERS")
+	renderedPath, manifestDir := manifestTree(t, rendered, runtimeLabRaw)
+	if err := checkManifest(renderedPath, manifestDir); err != nil {
+		t.Fatalf("checkManifest with an openobserve-otlp secretKeyRef = %v, want nil", err)
 	}
 }
 

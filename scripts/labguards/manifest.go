@@ -31,11 +31,16 @@ type labPolicy struct {
 	// nil list does not restrict the names.
 	serviceAccounts []string
 	// referenceableSecrets and referenceableConfigMaps are the only object
-	// names the manifests may reference (secretKeyRef, secretRef, configMapKeyRef,
-	// configMapRef, secret and configMap volumes, projected sources). A nil
-	// map does not check references.
+	// names the manifests may reference in any form (secretKeyRef, secretRef,
+	// configMapKeyRef, configMapRef, secret and configMap volumes, projected
+	// sources). A nil map does not check references.
 	referenceableSecrets    map[string]bool
 	referenceableConfigMaps map[string]bool
+	// envOnlySecrets are Secret names the set may additionally reference
+	// through env entries and envFrom blocks alone — never as a volume or
+	// projected source — so a credential Secret the pods consume can never
+	// quietly become file content. A nil map adds no names.
+	envOnlySecrets map[string]bool
 	// forbiddenSettings are strings no scalar in the manifests may contain; a
 	// nil list does not check. Violations never echo the offending value.
 	forbiddenSettings []string
@@ -97,6 +102,10 @@ var labPolicies = map[string]labPolicy{
 			"skills":         true,
 			"tool-providers": true,
 		},
+		// The Flux-owned OTLP credential Secret (endpoint + auth headers):
+		// consumed through envFrom on runtime, apigw and toolsd, and never
+		// created, patched or mounted by this set.
+		envOnlySecrets:    map[string]bool{"openobserve-otlp": true},
 		forbiddenSettings: []string{"OPENBAO_TOKEN", "DEV_AUTH"},
 	},
 }
@@ -342,7 +351,7 @@ func auditServiceAccount(g *guard, object map[string]any, source, ns string, pol
 // containers are audited exactly like the built-in ones: a debug sidecar can
 // mount a foreign Secret as easily as an init container can.
 func auditReferences(g *guard, object map[string]any, ns string, policy labPolicy) {
-	if policy.referenceableSecrets == nil && policy.referenceableConfigMaps == nil {
+	if policy.referenceableSecrets == nil && policy.referenceableConfigMaps == nil && policy.envOnlySecrets == nil {
 		return
 	}
 	spec := podSpec(object)
@@ -368,8 +377,7 @@ func auditReferences(g *guard, object map[string]any, ns string, policy labPolic
 				if valueFrom == nil {
 					continue
 				}
-				checkRefName(g, valueFrom["secretKeyRef"], "Secret",
-					policy.referenceableSecrets, label, ns)
+				checkSecretRef(g, valueFrom["secretKeyRef"], policy, true, label, ns)
 				checkRefName(g, valueFrom["configMapKeyRef"], "ConfigMap",
 					policy.referenceableConfigMaps, label, ns)
 			}
@@ -379,8 +387,7 @@ func auditReferences(g *guard, object map[string]any, ns string, policy labPolic
 				if !ok {
 					continue
 				}
-				checkRefName(g, entry["secretRef"], "Secret",
-					policy.referenceableSecrets, label, ns)
+				checkSecretRef(g, entry["secretRef"], policy, true, label, ns)
 				checkRefName(g, entry["configMapRef"], "ConfigMap",
 					policy.referenceableConfigMaps, label, ns)
 			}
@@ -395,10 +402,7 @@ func auditReferences(g *guard, object map[string]any, ns string, policy labPolic
 		label := base + " volume/" + scalarString(volume["name"])
 		secret, _ := volume["secret"].(map[string]any)
 		if secret != nil {
-			name := scalarString(secret["secretName"])
-			if !policy.referenceableSecrets[name] {
-				g.fail("%s references Secret %q, which is not on the %s reference allow-list", label, name, ns)
-			}
+			checkSecretName(g, scalarString(secret["secretName"]), policy, false, label, ns)
 		}
 		configMap, _ := volume["configMap"].(map[string]any)
 		if configMap != nil {
@@ -412,12 +416,46 @@ func auditReferences(g *guard, object map[string]any, ns string, policy labPolic
 			if !ok {
 				continue
 			}
-			checkRefName(g, source["secret"], "Secret",
-				policy.referenceableSecrets, label, ns)
+			checkSecretRef(g, source["secret"], policy, false, label, ns)
 			checkRefName(g, source["configMap"], "ConfigMap",
 				policy.referenceableConfigMaps, label, ns)
 		}
 	}
+}
+
+// secretAllowed reports whether the policy permits a Secret name in the
+// given form. Env and envFrom references may also name the policy's env-only
+// Secrets; volumes and projected sources may not.
+func (p labPolicy) secretAllowed(name string, asEnv bool) bool {
+	if p.referenceableSecrets[name] {
+		return true
+	}
+	return asEnv && p.envOnlySecrets[name]
+}
+
+// checkSecretRef checks one {name: ...} Secret reference; asEnv selects the
+// env forms' wider allow-list. checkRefName stays the ConfigMap path.
+func checkSecretRef(g *guard, ref any, policy labPolicy, asEnv bool, label, ns string) {
+	reference, ok := ref.(map[string]any)
+	if !ok {
+		return
+	}
+	checkSecretName(g, scalarString(reference["name"]), policy, asEnv, label, ns)
+}
+
+// checkSecretName checks one Secret name against the policy's allow-lists.
+// An env-only name reached as a volume or projected source gets its own
+// message; a missing name fails closed: an unnamed reference is not
+// referenceable.
+func checkSecretName(g *guard, name string, policy labPolicy, asEnv bool, label, ns string) {
+	if policy.secretAllowed(name, asEnv) {
+		return
+	}
+	if policy.envOnlySecrets[name] {
+		g.fail("%s references Secret %q as a volume; the %s policy allows it only as an env reference", label, name, ns)
+		return
+	}
+	g.fail("%s references Secret %q, which is not on the %s reference allow-list", label, name, ns)
 }
 
 // checkRefName checks one {name: ...} reference against the allow-list. A

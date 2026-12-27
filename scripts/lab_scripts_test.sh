@@ -166,11 +166,14 @@ else
 fi
 
 # The textual bans cover the generator inputs and the kustomization, which the
-# guard's object audit never parses as raw files.
+# guard's object audit never parses as raw files. openobserve-otlp is not
+# banned here: the manifests consume the homelab-owned Secret through envFrom
+# (the guard's env-only allow-list is what holds that line); the scripts
+# below are what must never name it.
 while IFS= read -r file; do
   # Comment lines are stripped first: the bans are about references and
   # values, and the manifests legitimately explain the ban in comments.
-  for text in 'OPENBAO_TOKEN' 'DEV_AUTH' ':latest' 'namespace: sandboxd-lab' 'openobserve-otlp'; do
+  for text in 'OPENBAO_TOKEN' 'DEV_AUTH' ':latest' 'namespace: sandboxd-lab'; do
     if grep -v '^[[:space:]]*#' "$file" | grep -Fq -- "$text"; then
       err "$file must not contain: $text"
     fi
@@ -277,7 +280,7 @@ for text in \
   'delete every member together to regenerate'; do
   require_literal "$runtime_deploy" "$text"
 done
-for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '-o yaml" | cat' 'delete namespace' 'apply -f deploy/k8s/agent-runtime-lab/namespace'; do
+for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '-o yaml" | cat' 'delete namespace' 'apply -f deploy/k8s/agent-runtime-lab/namespace' 'openobserve-otlp'; do
   forbid_literal "$runtime_deploy" "$text"
 done
 # The issuer and operator pins are deploy-time values: placeholders are the
