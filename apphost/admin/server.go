@@ -94,7 +94,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch r.URL.Path {
-	case whoamiPath, enrollPath, revokePath:
+	case whoamiPath, enrollPath, revokePath, publishPath, approvePath, rejectPath, retirePath, stopPath, resumePath, versionsPath:
 		if r.Method != http.MethodPost {
 			w.Header().Set("Allow", http.MethodPost)
 			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "")
@@ -112,6 +112,20 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleEnroll(w, r, principal)
 	case revokePath:
 		s.handleRevoke(w, r, principal)
+	case publishPath:
+		s.handlePublish(w, r, principal)
+	case approvePath:
+		s.handleApprove(w, r, principal)
+	case rejectPath:
+		s.handleReject(w, r, principal)
+	case retirePath:
+		s.handleRetire(w, r, principal)
+	case stopPath:
+		s.handleStop(w, r, principal)
+	case resumePath:
+		s.handleResume(w, r, principal)
+	case versionsPath:
+		s.handleVersions(w, r, principal)
 	}
 }
 
