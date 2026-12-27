@@ -1,9 +1,13 @@
 package conformance_test
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -21,7 +25,16 @@ var archFiles = []string{
 	"docs/architecture/authz.html",
 }
 
-// archRead reads one architecture file relative to the repository root.
+// htmlCommentRE matches an HTML comment. A comment is never rendered, so a
+// name, link or env var that lives only inside one does not cover the page:
+// archRead removes comments before any matching happens.
+var htmlCommentRE = regexp.MustCompile(`(?s)<!--.*?-->`)
+
+// archRead reads one architecture file relative to the repository root, with
+// HTML comments removed. Script and style blocks are kept on purpose: the
+// pages render their data tables (binaries, ADR index, run modes) from
+// JavaScript string data through innerHTML, so a name inside a script block
+// is visible on the page — only an HTML comment provably is not.
 func archRead(t *testing.T, rel string) string {
 	t.Helper()
 	// #nosec G304 -- rel is one of this test's own architecture files, never input.
@@ -29,15 +42,14 @@ func archRead(t *testing.T, rel string) string {
 	if err != nil {
 		t.Fatalf("read %s: %v", rel, err)
 	}
-	return string(data)
+	return htmlCommentRE.ReplaceAllString(string(data), "")
 }
 
-// archNamesCmdDir reports whether the page names cmd/<name> as a whole
-// word. A plain substring check is not enough: cmd/sandboxd-lab must not
-// satisfy the check for cmd/sandboxd, so a mention counts only when the
-// byte after it cannot continue a directory name.
-func archNamesCmdDir(page, name string) bool {
-	needle := "cmd/" + name
+// archNames reports whether page contains needle as a whole word: the byte
+// after a match must not be able to continue a name. A plain substring check
+// is not enough: cmd/sandboxd-lab must not satisfy the check for cmd/sandboxd,
+// and a link to 0001-x.mdx must not satisfy the check for 0001-x.md.
+func archNames(page, needle string) bool {
 	for i := 0; ; {
 		j := strings.Index(page[i:], needle)
 		if j < 0 {
@@ -75,7 +87,7 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 			if !e.IsDir() {
 				continue
 			}
-			if name := e.Name(); !archNamesCmdDir(m, name) {
+			if name := e.Name(); !archNames(m, "cmd/"+name) {
 				t.Errorf("docs/architecture/map.html does not name cmd/%s", name)
 			}
 		}
@@ -94,8 +106,9 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 				continue
 			}
 			// The pages live in docs/architecture, so a link to an ADR is
-			// the relative path ../adr/<file>.
-			if !strings.Contains(m, "../adr/"+name) {
+			// the relative path ../adr/<file>, matched as a whole word so a
+			// longer file name cannot stand in for the real one.
+			if !archNames(m, "../adr/"+name) {
 				t.Errorf("docs/architecture/map.html does not link docs/adr/%s", name)
 			}
 			linked++
@@ -103,7 +116,7 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 		if linked == 0 {
 			t.Fatal("docs/adr contains no ADR files: the worktree is incomplete")
 		}
-		if !strings.Contains(m, "../adr/README.md") {
+		if !archNames(m, "../adr/README.md") {
 			t.Error("docs/architecture/map.html does not link the ADR index (docs/adr/README.md)")
 		}
 	})
@@ -113,10 +126,19 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 		for _, rel := range archFiles {
 			text := archRead(t, rel)
 			var targets []string
-			for _, re := range []*regexp.Regexp{mdLinkRE, hrefRE, jsPathRE} {
-				for _, match := range re.FindAllStringSubmatch(text, -1) {
-					targets = append(targets, match[1])
+			for _, match := range mdLinkRE.FindAllStringSubmatch(text, -1) {
+				targets = append(targets, match[1])
+			}
+			for _, match := range hrefRE.FindAllStringSubmatch(text, -1) {
+				for _, g := range match[1:] {
+					if g != "" {
+						targets = append(targets, g)
+						break
+					}
 				}
+			}
+			for _, match := range jsPathRE.FindAllStringSubmatch(text, -1) {
+				targets = append(targets, match[1])
 			}
 			if strings.HasSuffix(rel, ".html") && len(targets) == 0 {
 				t.Errorf("%s contains no links at all", rel)
@@ -148,8 +170,11 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 			}
 		}
 
-		// One corpus of every Go file under cmd/ and internal/, read once.
-		var corpus strings.Builder
+		// Every identifier and string literal in the Go under cmd/ and
+		// internal/, parsed once. Comments are dropped by the parser, so an
+		// env var named only in a Go comment does not exist.
+		idents := make(map[string]bool)
+		var literals strings.Builder
 		for _, dir := range []string{"cmd", "internal"} {
 			root := filepath.Join(repoRoot, dir)
 			err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -160,19 +185,35 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 					return nil
 				}
 				// #nosec G304,G122 -- path walks the repository's own cmd/ and internal/ trees at test time, never input.
-				data, err := os.ReadFile(path)
+				fset := token.NewFileSet()
+				file, err := parser.ParseFile(fset, path, nil, 0)
 				if err != nil {
 					return err
 				}
-				corpus.Write(data)
-				corpus.WriteByte('\n')
+				ast.Inspect(file, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.Ident:
+						idents[x.Name] = true
+					case *ast.BasicLit:
+						if x.Kind != token.STRING {
+							return true
+						}
+						if v, err := strconv.Unquote(x.Value); err == nil {
+							literals.WriteString(v)
+						} else {
+							literals.WriteString(x.Value)
+						}
+						literals.WriteByte('\n')
+					}
+					return true
+				})
 				return nil
 			})
 			if err != nil {
 				t.Fatalf("walk %s: %v", dir, err)
 			}
 		}
-		code := corpus.String()
+		codeLiterals := literals.String()
 
 		seen := make(map[string]bool)
 		for _, name := range envVarRE.FindAllString(runModesText(t), -1) {
@@ -183,9 +224,10 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 			if envToday[name] {
 				continue
 			}
-			if !strings.Contains(code, name) {
-				t.Errorf("run-modes doc names env var %s, which is neither in internal/settings/testdata/env-today.txt nor read by any Go file under cmd/ or internal/", name)
+			if idents[name] || strings.Contains(codeLiterals, name) {
+				continue
 			}
+			t.Errorf("run-modes doc names env var %s, which is neither in internal/settings/testdata/env-today.txt nor an identifier or string literal in any Go file under cmd/ or internal/", name)
 		}
 	})
 }
@@ -193,8 +235,11 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 var (
 	// mdLinkRE matches a markdown link's target, ignoring any fragment.
 	mdLinkRE = regexp.MustCompile(`\[[^]]+\]\(([^)#\s]+)`)
-	// hrefRE matches href attributes that are not same-page fragments.
-	hrefRE = regexp.MustCompile(`href="([^"#]+)"`)
+	// hrefRE matches href attributes in either quote style, ignoring
+	// same-page fragments; the target is whichever alternative matched.
+	// (RE2 has no backreferences, so the two quote styles are an
+	// alternation with one capture group each.)
+	hrefRE = regexp.MustCompile(`href=(?:"([^"#]+)"|'([^'#]+)')`)
 	// jsPathRE matches a repository-relative path assigned to a top-level
 	// JavaScript constant (map.html builds its contract links from one).
 	jsPathRE = regexp.MustCompile(`const [A-Z][A-Z0-9_]* = "(\.\./[^"]+)"`)
