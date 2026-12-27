@@ -12,25 +12,29 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 )
 
-// TestStartRestateRetriesWithFreshAttemptContext proves a container start
-// failure gets its own bounded context: reusing the failed attempt's context
-// makes every later attempt fail with the original deadline.
+// TestStartRestateRetriesWithFreshAttemptContext proves each container
+// start gets a complete timeout budget: after the first fake Docker attempt
+// actually reaches its deadline, the second still receives a live context.
 func TestStartRestateRetriesWithFreshAttemptContext(t *testing.T) {
-	previous := restateRun
-	t.Cleanup(func() { restateRun = previous })
+	previousRun := restateRun
+	previousTimeout := restateStartAttemptTimeout
+	t.Cleanup(func() {
+		restateRun = previousRun
+		restateStartAttemptTimeout = previousTimeout
+	})
+	restateStartAttemptTimeout = 25 * time.Millisecond
 	var attempts []context.Context
 	secondAttemptLive := false
 	restateRun = func(ctx context.Context, _ int) (testcontainers.Container, error) {
 		attempts = append(attempts, ctx)
 		if len(attempts) == 1 {
-			return nil, context.DeadlineExceeded
+			<-ctx.Done()
+			return nil, ctx.Err()
 		}
 		secondAttemptLive = ctx.Err() == nil
 		return nil, nil
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if _, err := startRestate(ctx, t, 12345); err != nil {
+	if _, err := startRestate(t, 12345); err != nil {
 		t.Fatalf("start Restate after a transient first failure: %v", err)
 	}
 	if len(attempts) != 2 {
@@ -39,8 +43,8 @@ func TestStartRestateRetriesWithFreshAttemptContext(t *testing.T) {
 	if attempts[0] == attempts[1] {
 		t.Fatal("both start attempts shared one context")
 	}
-	if !errors.Is(attempts[0].Err(), context.Canceled) {
-		t.Fatalf("first attempt context = %v, want canceled after cleanup", attempts[0].Err())
+	if !errors.Is(attempts[0].Err(), context.DeadlineExceeded) {
+		t.Fatalf("first attempt context = %v, want deadline exceeded", attempts[0].Err())
 	}
 	if !secondAttemptLive {
 		t.Fatal("second attempt inherited a canceled or expired context")

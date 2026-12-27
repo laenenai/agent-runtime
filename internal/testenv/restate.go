@@ -34,8 +34,7 @@ const restateImage = "restatedev/restate:1.8.1"
 const (
 	// restateStartAttempts bounds how often RestateEndpoint retries a container
 	// start that failed for an infrastructure reason.
-	restateStartAttempts       = 3
-	restateStartAttemptTimeout = 4 * time.Minute
+	restateStartAttempts = 3
 
 	// restateRegisterAttempts bounds discovery retries while a freshly created
 	// SSH tunnel starts passing valid HTTP responses.
@@ -46,6 +45,10 @@ const (
 // restateAdmins maps an ingress base URL to the admin base URL of the same
 // container, so a test can read application state through the admin query API.
 var restateAdmins sync.Map
+
+// restateStartAttemptTimeout is one start attempt's complete budget. It is a
+// variable so a unit test can expire a real attempt without a four-minute wait.
+var restateStartAttemptTimeout = 4 * time.Minute
 
 // restateRun starts one Restate container and its host-port forwarding sidecar.
 // Tests replace it to exercise the retry lifecycle without a Docker daemon.
@@ -62,12 +65,12 @@ var restateRun = func(ctx context.Context, port int) (testcontainers.Container, 
 // startRestate gives every start attempt its own deadline. Reusing a failed
 // attempt's context makes the remaining attempts fail with the old deadline
 // instead of giving Docker a fresh chance on a loaded host.
-func startRestate(ctx context.Context, t *testing.T, port int) (testcontainers.Container, error) {
+func startRestate(t *testing.T, port int) (testcontainers.Container, error) {
 	t.Helper()
 	var ctr testcontainers.Container
 	var err error
 	for attempt := 1; attempt <= restateStartAttempts; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, restateStartAttemptTimeout)
+		attemptCtx, cancel := context.WithTimeout(context.Background(), restateStartAttemptTimeout)
 		ctr, err = restateRun(attemptCtx, port)
 		cancel()
 		if err == nil {
@@ -75,9 +78,6 @@ func startRestate(ctx context.Context, t *testing.T, port int) (testcontainers.C
 		}
 		_ = testcontainers.TerminateContainer(ctr) // nil-safe; removes a half-started container
 		t.Logf("testenv: start Restate (attempt %d/%d): %v", attempt, restateStartAttempts, err)
-		if ctx.Err() != nil {
-			break
-		}
 	}
 	return nil, err
 }
@@ -128,15 +128,12 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 		t.Fatalf("testenv: service port %q: %v", portStr, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), restateStartAttemptTimeout)
-	defer cancel()
-
 	// Starting Restate with host port access also starts testcontainers' sshd
 	// helper. Under a loaded Docker daemon (parallel container tests, image
 	// builds) that helper's readiness check can time out even though nothing
 	// is wrong, which made the merge gate fail at random. Retry the whole
 	// start a bounded number of times, removing any half-started container.
-	ctr, err := startRestate(ctx, t, port)
+	ctr, err := startRestate(t, port)
 	if err != nil {
 		t.Fatalf("testenv: start Restate: %v", err)
 	}
@@ -148,6 +145,10 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 		}
 	})
 
+	// Host/port discovery and registration get their own budget after all start
+	// attempts; a failed start cannot consume the setup deadline too.
+	ctx, cancel := context.WithTimeout(context.Background(), restateStartAttemptTimeout)
+	defer cancel()
 	host, err := ctr.Host(ctx)
 	if err != nil {
 		t.Fatalf("testenv: Restate host: %v", err)
