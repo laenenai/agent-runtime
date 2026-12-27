@@ -193,8 +193,40 @@ func TestEveryAnswerHasRequestID(t *testing.T) {
 	}
 }
 
-func TestInboundRequestIDNotEchoed(t *testing.T) {
+// The bundle download is the one GET the app listener accepts; every other
+// method is refused before the bundle handler runs.
+func TestBundleRouteMethodNotAllowed(t *testing.T) {
 	t.Parallel()
+
+	env := newTestEnv(t, ratelimit.Defaults)
+	fetch := env.runtime.Mint(t, env.app(t, "appa"), "skills.fetch", nil)
+	bundlePath := "/skills/v1/bundles/org%2Fdemo/sha256:" + sixtyFourHex
+
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodDelete} {
+		recorder := env.do(method, hostA, hostA, bundlePath, fetch)
+		if recorder.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("%s on the bundle route: status = %d (body %q); want 405", method, recorder.Code, recorder.Body.String())
+		}
+		if got := recorder.Header().Get("Allow"); got != http.MethodGet {
+			t.Fatalf("%s on the bundle route: Allow = %q; want GET", method, got)
+		}
+		assertBody(t, recorder, `{"code":"method_not_allowed"}`)
+		if env.bundle.count() != 0 {
+			t.Fatalf("the bundle handler was invoked on a %s request", method)
+		}
+	}
+
+	// The route itself is alive for GET, so the 405s above are the method
+	// rule and not a dead route.
+	if got := env.do(http.MethodGet, hostA, hostA, bundlePath, fetch); got.Code != http.StatusOK {
+		t.Fatalf("GET on the bundle route: status = %d; want 200", got.Code)
+	}
+	if env.bundle.count() != 1 {
+		t.Fatalf("the bundle handler saw %d calls; want the one GET", env.bundle.count())
+	}
+}
+
+func TestInboundRequestIDNotEchoed(t *testing.T) {	t.Parallel()
 
 	env := newTestEnv(t, ratelimit.Defaults)
 	recorder := httptest.NewRecorder()

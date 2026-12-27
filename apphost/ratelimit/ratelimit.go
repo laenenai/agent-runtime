@@ -4,12 +4,13 @@
 // per process (lead's call): two replicas each run their own buckets, which
 // doubles the effective limit, accepted for R1.
 //
-// Invariant: every bucket key includes the app. Two hosted apps never share
-// a bucket however identical their deployment, tenant, thread or run ids
-// are, and a key with an empty or malformed field is refused rather than
-// aggregated into another caller's bucket. The bucket keys are built here,
-// from validated fields only; nothing a caller sent is ever used as a key
-// unvalidated.
+// Invariant: every bucket key includes the app and the scope. Two hosted
+// apps never share a bucket however identical their deployment, tenant,
+// thread or run ids are, no scope's budget is spent by another scope's
+// requests, and a key with an empty or malformed field is refused rather
+// than aggregated into another caller's bucket. The bucket keys are built
+// here, from validated fields only; nothing a caller sent is ever used as a
+// key unvalidated.
 package ratelimit
 
 import (
@@ -94,7 +95,9 @@ func New(limits map[Scope]Limits, now func() time.Time) *Limiter {
 // Allow reports whether one request of scope s is admitted, and how long to
 // wait before asking again when it is not: rounded up to whole seconds and
 // never below one. The window is sliding: an event leaves its buckets
-// exactly Window after it was recorded. A request is admitted only when all
+// exactly Window after it was recorded. Every bucket is per scope: each
+// scope counts only its own requests, so spending one scope's budget leaves
+// the others untouched (contract §3.5). A request is admitted only when all
 // four buckets admit it, and only an admitted request is recorded — a
 // refused request counts nowhere, so a flood of refusals cannot fill a
 // shared bucket and block other callers.
@@ -106,10 +109,10 @@ func (l *Limiter) Allow(s Scope, k Key) (bool, time.Duration) {
 	now := l.now()
 
 	var names [bucketCount]string
-	names[bucketRun] = "run\x00" + k.App + "\x00" + k.Deployment + "\x00" + k.MJTI
-	names[bucketThread] = "thr\x00" + k.App + "\x00" + k.Deployment + "\x00" + k.Thread
-	names[bucketTenant] = "ten\x00" + k.App + "\x00" + k.Tenant
-	names[bucketDeployment] = "dep\x00" + k.App + "\x00" + k.Deployment
+	names[bucketRun] = string(s) + "\x00run\x00" + k.App + "\x00" + k.Deployment + "\x00" + k.MJTI
+	names[bucketThread] = string(s) + "\x00thr\x00" + k.App + "\x00" + k.Deployment + "\x00" + k.Thread
+	names[bucketTenant] = string(s) + "\x00ten\x00" + k.App + "\x00" + k.Tenant
+	names[bucketDeployment] = string(s) + "\x00dep\x00" + k.App + "\x00" + k.Deployment
 	sizes := [bucketCount]int{limits.PerRun, limits.PerThread, limits.PerTenant, limits.PerRuntime}
 
 	l.mu.Lock()
