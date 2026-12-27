@@ -8,10 +8,11 @@ import (
 // runtimeLabRendered mirrors the shape kustomize produces for the runtime lab
 // manifests after a build: every image digest-pinned, the three
 // ServiceAccounts, the Restate StatefulSet, the runtime and apigw Deployments
-// with their OpenBao logins and projected, expiring tokens, one config Job,
-// and the apigw LoadBalancer Service with the Cilium LB-IPAM address claim
-// the kustomize patch adds. It exercises every audit the agent-runtime-lab
-// policy adds.
+// with their OpenBao logins and projected, expiring tokens, the toolsd
+// Deployment, one config Job, and the apigw LoadBalancer Service with the
+// Cilium LB-IPAM address claim the kustomize patch adds. It exercises every
+// audit the agent-runtime-lab policy adds, including the required Deployment
+// inventory: exactly runtime, apigw and toolsd.
 const runtimeLabRendered = `apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -161,6 +162,18 @@ spec:
                   path: token
                   expirationSeconds: 3600
 ---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: toolsd
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      containers:
+        - name: toolsd
+          image: zot.home.laenen.ai/agent-runtime/toolsd:lab-r0@sha256:7777777777777777777777777777777777777777777777777777777777777777
+---
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -190,6 +203,7 @@ resources:
   - serviceaccounts.yaml
   - runtime-deployment.yaml
   - apigw-deployment.yaml
+  - toolsd-deployment.yaml
   - apply-issuers-job.yaml
 `,
 	"serviceaccounts.yaml": `apiVersion: v1
@@ -291,6 +305,18 @@ spec:
               - serviceAccountToken:
                   path: token
                   expirationSeconds: 3600
+`,
+	"toolsd-deployment.yaml": `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: toolsd
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      containers:
+        - name: toolsd
+          image: zot.home.laenen.ai/agent-runtime/toolsd:lab-r0
 `,
 	"apply-issuers-job.yaml": `apiVersion: batch/v1
 kind: Job
@@ -571,6 +597,74 @@ spec:
 			name:     "rendered apigw not a LoadBalancer",
 			rendered: mutateRuntimeLab("spec:\n  type: LoadBalancer\n", "spec:\n  type: ClusterIP\n"),
 			want:     `rendered: Service/apigw is not a LoadBalancer Service, but the agent-runtime-lab policy requires the public gateway to stay one`,
+		},
+		{
+			name: "rendered apigw renamed out of the Deployment inventory",
+			rendered: mutateRuntimeLab(
+				"kind: Deployment\nmetadata:\n  name: apigw\n  namespace: agent-runtime-lab",
+				"kind: Deployment\nmetadata:\n  name: apigw-renamed\n  namespace: agent-runtime-lab"),
+			want: `rendered: Deployment/apigw-renamed is not one of the agent-runtime-lab Deployments runtime, apigw, toolsd`,
+		},
+		{
+			name: "rendered apigw renamed and claiming the runtime's OpenBao role",
+			rendered: strings.Replace(
+				mutateRuntimeLab("kind: Deployment\nmetadata:\n  name: apigw\n  namespace: agent-runtime-lab",
+					"kind: Deployment\nmetadata:\n  name: apigw-renamed\n  namespace: agent-runtime-lab"),
+				"value: ar-apigw", "value: ar-runtime", 1),
+			want: `rendered: Deployment/apigw-renamed is not one of the agent-runtime-lab Deployments runtime, apigw, toolsd`,
+		},
+		{
+			name:     "raw Deployment renamed out of the inventory",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"kind: Deployment\nmetadata:\n  name: apigw\n", "kind: Deployment\nmetadata:\n  name: apigw-renamed\n", 1),
+			}),
+			want: `apigw-deployment.yaml: Deployment/apigw-renamed is not one of the agent-runtime-lab Deployments runtime, apigw, toolsd`,
+		},
+		{
+			name: "rendered fourth Deployment outside the inventory",
+			rendered: runtimeLabRendered + `---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: extra
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      containers:
+        - name: extra
+          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0@sha256:5555555555555555555555555555555555555555555555555555555555555555
+`,
+			want: `rendered: Deployment/extra is not one of the agent-runtime-lab Deployments runtime, apigw, toolsd`,
+		},
+		{
+			name:     "raw fourth Deployment outside the inventory",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": runtimeLabRaw["apigw-deployment.yaml"] + `---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: extra
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      containers:
+        - name: extra
+          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0
+`,
+			}),
+			want: `apigw-deployment.yaml: Deployment/extra is not one of the agent-runtime-lab Deployments runtime, apigw, toolsd`,
+		},
+		{
+			name: "rendered stream without the toolsd Deployment",
+			rendered: mutateRuntimeLab(
+				"---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: toolsd\n  namespace: agent-runtime-lab\nspec:\n  template:\n    spec:\n      containers:\n        - name: toolsd\n          image: zot.home.laenen.ai/agent-runtime/toolsd:lab-r0@sha256:7777777777777777777777777777777777777777777777777777777777777777\n",
+				""),
+			want: `the rendered stream ships no Deployment/toolsd, but the agent-runtime-lab policy requires it`,
 		},
 		{
 			name:     "rendered apigw without its OpenBao role",

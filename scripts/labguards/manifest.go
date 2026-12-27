@@ -55,6 +55,14 @@ type labPolicy struct {
 	// exact Kubernetes auth role, and the shared login shape the audit
 	// checks, raw and rendered alike. A nil list does not check.
 	openBaoDeployments []openBaoDeployment
+	// requiredDeployments, when non-empty, is the namespace's exact
+	// Deployment inventory: no Deployment outside it may ship, raw or
+	// rendered, and the rendered stream must carry every name in it, none
+	// missing. The login rules above only bind a Deployment while it
+	// keeps its name — a rename walks the whole login out of the audit —
+	// so the inventory itself, not just the login shape, is guarded. A nil
+	// list does not check.
+	requiredDeployments []string
 }
 
 // serviceRules holds a namespace's Service invariants. A nil *serviceRules in
@@ -152,6 +160,11 @@ var labPolicies = map[string]labPolicy{
 			loadBalancerName:    "apigw",
 			loadBalancerAddress: "192.168.10.253",
 		},
+		// The set ships exactly these three Deployments — the two OpenBao
+		// workers and toolsd — and nothing may add a fourth, rename one out
+		// of the audited set, or drop one: the rendered stream must carry
+		// all three, and the raw files may ship none outside them.
+		requiredDeployments: []string{"runtime", "apigw", "toolsd"},
 		// Both worker Deployments log into OpenBao with their own
 		// Kubernetes identity: their own ServiceAccount and role, and the
 		// projected, expiring token as the only credential.
@@ -203,7 +216,9 @@ const (
 // set's own Secrets and ConfigMaps, no forbidden credential setting, the
 // Service rules the policy configures (no deprecated spec.loadBalancerIP, no
 // NodePort, only the named LoadBalancer, and its exact rendered address
-// claim), the OpenBao login every listed Deployment must carry, no floating
+// claim), the exact Deployment inventory the policy requires (no Deployment
+// outside it, raw or rendered; every required name present in the rendered
+// stream), the OpenBao login every listed Deployment must carry, no floating
 // :latest tag, and every rendered image pinned to an exact sha256 digest.
 // Violations are returned one per line in a single error; a missing or
 // malformed input is a hard error instead. It returns nil only when every
@@ -254,6 +269,7 @@ func checkManifest(renderedPath, manifestDir string) error {
 
 	auditPolicyObjects(&g, rendered, "rendered", ns, policy)
 	auditLoadBalancerClaim(&g, rendered, ns, policy)
+	auditRequiredDeployments(&g, rendered, ns, policy)
 	auditInitContainers(&g, rendered)
 	auditImages(&g, rendered)
 	return g.err()
@@ -391,15 +407,17 @@ func auditNamespaces(g *guard, objects []map[string]any, source, ns string, poli
 // auditPolicyObjects applies the namespace's policy to one source's objects:
 // the approved ServiceAccount names, the Secret and ConfigMap reference
 // allow-lists, the forbidden credential settings, the Service shapes the
-// policy refuses, and the OpenBao login the policy's listed Deployments must
-// carry. A policy that does not configure a check leaves that check off, so
-// the sandboxd set keeps exactly its historical behavior.
+// policy refuses, the Deployment inventory it requires, and the OpenBao
+// login the policy's listed Deployments must carry. A policy that does not
+// configure a check leaves that check off, so the sandboxd set keeps exactly
+// its historical behavior.
 func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, policy labPolicy) {
 	for _, object := range objects {
 		auditServiceAccount(g, object, source, ns, policy)
 		auditReferences(g, object, ns, policy)
 		auditForbiddenSettings(g, object, policy)
 		auditService(g, object, source, ns, policy)
+		auditDeploymentName(g, object, source, ns, policy)
 		auditOpenBaoLogin(g, object, source, policy)
 	}
 }
@@ -475,6 +493,50 @@ func auditLoadBalancerClaim(g *guard, rendered []map[string]any, ns string, poli
 	}
 	g.fail("the rendered stream ships no Service/%s, but the %s policy requires the lab's public LoadBalancer gateway",
 		policy.services.loadBalancerName, ns)
+}
+
+// auditDeploymentName holds every Deployment to the policy's required
+// inventory: where a namespace names one, a Deployment outside it may not
+// ship, in the raw files or in the rendered stream. A listed Deployment's
+// OpenBao login rules only bind while the Deployment keeps its name — a
+// rename walks the whole login out of that audit — so refusing unknown
+// Deployment names is what makes a rename impossible to deploy, whatever
+// identity or role the renamed object carries.
+func auditDeploymentName(g *guard, object map[string]any, source, ns string, policy labPolicy) {
+	if len(policy.requiredDeployments) == 0 || scalarString(object["kind"]) != "Deployment" {
+		return
+	}
+	name := objectName(object)
+	for _, allowed := range policy.requiredDeployments {
+		if name == allowed {
+			return
+		}
+	}
+	g.fail("%s: Deployment/%s is not one of the %s Deployments %s",
+		source, name, ns, strings.Join(policy.requiredDeployments, ", "))
+}
+
+// auditRequiredDeployments holds the rendered stream to the positive half of
+// the Deployment inventory: every Deployment the policy requires must
+// actually ship. The raw files are held to the name check alone — the
+// rendered stream is what deploys, so a raw file the kustomization drops
+// never reaches the cluster and only the rendered stream can prove the
+// lab's full Deployment set arrived.
+func auditRequiredDeployments(g *guard, rendered []map[string]any, ns string, policy labPolicy) {
+	if len(policy.requiredDeployments) == 0 {
+		return
+	}
+	shipped := map[string]bool{}
+	for _, object := range rendered {
+		if scalarString(object["kind"]) == "Deployment" {
+			shipped[objectName(object)] = true
+		}
+	}
+	for _, required := range policy.requiredDeployments {
+		if !shipped[required] {
+			g.fail("the rendered stream ships no Deployment/%s, but the %s policy requires it", required, ns)
+		}
+	}
 }
 
 // auditOpenBaoLogin holds every Deployment the policy lists to the lab's
