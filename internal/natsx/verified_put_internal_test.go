@@ -90,6 +90,30 @@ func objectDigestOf(payload []byte) string {
 	return objectDigest(h)
 }
 
+// TestVerifiedAckPublisherDrainsAfterRefusal proves that a refused publish
+// does not make drain return while another publish is still in flight. The
+// caller purges a refused write's chunks as soon as drain returns, so an early
+// return can purge first and leave the later acknowledged chunk orphaned.
+func TestVerifiedAckPublisherDrainsAfterRefusal(t *testing.T) {
+	p := &verifiedAckPublisher{acks: make(chan *nats.Msg, 2), inflight: 2}
+	p.acks <- &nats.Msg{Data: []byte(`{"error":{"code":429,"err_code":10167,"description":"too many requests"}}`)}
+	p.acks <- &nats.Msg{Data: []byte(`{"stream":"OBJ_workspace","seq":2}`)}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	_, err := p.drain(ctx)
+	var apiErr *jetstream.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode != 10167 {
+		t.Fatalf("drain error = %v, want the server's 10167 refusal", err)
+	}
+	if got := p.outstanding(); got != 0 {
+		t.Fatalf("drain returned with %d publishes still in flight", got)
+	}
+	if got := len(p.acks); got != 0 {
+		t.Fatalf("drain left %d acknowledgements unconsumed", got)
+	}
+}
+
 // TestVerifiedPutMissingChunkAckFails is the missing-ack contract: a chunk
 // publish whose acknowledgement never arrives — even though the chunk itself
 // reached the stream — must fail the whole write, publish no meta, and leave

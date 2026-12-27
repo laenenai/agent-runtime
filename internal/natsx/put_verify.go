@@ -203,6 +203,9 @@ func (p *verifiedAckPublisher) outstanding() int {
 // compare-and-set conflict); a success acknowledgement must name the stream
 // and a sequence, or it is not proof the server accepted the publish.
 func (p *verifiedAckPublisher) consume(m *nats.Msg) error {
+	p.mu.Lock()
+	p.inflight--
+	p.mu.Unlock()
 	var resp verifiedPubAckResponse
 	if err := json.Unmarshal(m.Data, &resp); err != nil {
 		return ErrPutUnacknowledged
@@ -213,19 +216,26 @@ func (p *verifiedAckPublisher) consume(m *nats.Msg) error {
 	if resp.PubAck == nil || resp.Stream == "" || resp.Sequence == 0 {
 		return ErrPutUnacknowledged
 	}
-	p.mu.Lock()
-	p.inflight--
-	p.mu.Unlock()
 	return nil
 }
 
 // drain waits until every in-flight publish has been acknowledged. Any error
-// acknowledgement fails the drain; a reply that never arrives fails it once
-// verifiedAckWait (or the context's earlier deadline) passes — a missing
-// reply is never success. It returns the last acknowledgement consumed, so
-// a single-publish drain (the meta's) can read its sequence.
+// acknowledgement is remembered and returned after every other reply has been
+// consumed: the caller purges a refused write's chunks when drain returns, so
+// returning early can race an accepted chunk into the stream after the purge.
+// A reply that never arrives fails once verifiedAckWait (or the context's
+// earlier deadline) passes — a missing reply is never success. It returns the
+// last acknowledgement consumed, so a single-publish drain (the meta's) can
+// read its sequence.
 func (p *verifiedAckPublisher) drain(ctx context.Context) (*jetstream.PubAck, error) {
 	var last *jetstream.PubAck
+	var drainErr error
+	fail := func(err error) (*jetstream.PubAck, error) {
+		if drainErr != nil {
+			return nil, errors.Join(drainErr, err)
+		}
+		return nil, err
+	}
 	wait := verifiedAckWait
 	if deadline, ok := ctx.Deadline(); ok {
 		if remain := time.Until(deadline); remain < wait {
@@ -237,21 +247,21 @@ func (p *verifiedAckPublisher) drain(ctx context.Context) (*jetstream.PubAck, er
 		select {
 		case m := <-p.acks:
 			timer.Stop()
-			if err := p.consume(m); err != nil {
-				return nil, err
+			if err := p.consume(m); err != nil && drainErr == nil {
+				drainErr = err
 			}
 			var resp verifiedPubAckResponse
 			if json.Unmarshal(m.Data, &resp) == nil {
 				last = resp.PubAck
 			}
 		case <-timer.C:
-			return nil, ErrPutUnacknowledged
+			return fail(ErrPutUnacknowledged)
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, fmt.Errorf("natsx: object publish: %w", ctx.Err())
+			return fail(fmt.Errorf("natsx: object publish: %w", ctx.Err()))
 		}
 	}
-	return last, nil
+	return last, drainErr
 }
 
 // verifiedCASConflict reports whether err is the server's wrong-last-sequence
