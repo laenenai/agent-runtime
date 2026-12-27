@@ -145,26 +145,42 @@ func TestFormatterIsRequiredEvenWithFourOtherInterfaces(t *testing.T) {
 	}
 }
 
-// TestErrorValuesAreTheirOwnRendering pins both halves of the error mode: no
-// interface is required of an error, because its text was fixed when it was
-// assembled and nothing can redact it after the fact, and the containment
-// half still applies to that text in full — an error quoting the material is
-// flagged through the fmt verbs, which is how a store or transport failure
-// leaks a path.
-func TestErrorValuesAreTheirOwnRendering(t *testing.T) {
-	t.Parallel()
+// expectSelfTestFailure runs a negative fixture in testing's own isolated
+// runner. A failing subtest created with t.Run would fail its parent as well,
+// so it cannot capture an assertion helper's expected failure.
+func expectSelfTestFailure(t *testing.T, name string, test func(t *testing.T)) {
+	t.Helper()
+	if testing.RunTests(func(string, string) (bool, error) { return true, nil }, []testing.InternalTest{{Name: name, F: test}}) {
+		t.Errorf("%s passed, want the assertion to fail", name)
+	}
+}
 
+// NoSecretLeaksInError checks an already assembled error's text without
+// exempting error implementations from the four-interface discipline when
+// they are material-bearing values in their own right.
+func TestNoSecretLeaksInError(t *testing.T) {
 	clean := fmt.Errorf("store: sync object: %w", errors.New("unavailable"))
-	if missing := missingRedactionInterfaces(clean); len(missing) != 0 {
-		t.Errorf("missingRedactionInterfaces(error) = %v, want none: an error is its own rendering", missing)
-	}
-	if leaks := renderingLeaks(clean, selfTestMaterial); len(leaks) != 0 {
-		t.Errorf("a clean error was reported as leaking:\n%s", formatLeaks(leaks))
-	}
+	NoSecretLeaksInError(t, clean, selfTestMaterial)
+
 	leaky := fmt.Errorf("store: open %s: unavailable", selfTestMaterial)
-	if leaks := renderingLeaks(leaky, selfTestMaterial); len(leaks) == 0 {
-		t.Fatal("an error whose text quotes the material was reported as leaking nothing")
-	}
+	expectSelfTestFailure(t, "LeakyErrorIsFlagged", func(t *testing.T) {
+		NoSecretLeaksInError(t, leaky, selfTestMaterial)
+	})
+}
+
+// secretBearingError has safe error text and holds material behind a pointer,
+// so its incidental renderings disclose neither the bytes nor their length.
+// Its Error method alone must not exempt it from the rendering interfaces.
+type secretBearingError struct{ material *string }
+
+func (secretBearingError) Error() string { return "store: unavailable" }
+
+func TestSecretBearingErrorStillRequiresEveryRenderingInterface(t *testing.T) {
+	material := string(selfTestMaterial)
+	value := secretBearingError{material: &material}
+	expectSelfTestFailure(t, "ErrorExemptionIsRefused", func(t *testing.T) {
+		NoSecretLeaksInAnyRendering(t, value, selfTestMaterial)
+	})
 }
 
 func TestLengthIsTreatedAsDisclosure(t *testing.T) {

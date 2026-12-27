@@ -208,9 +208,7 @@ func TestS3blobErrorsHideURL(t *testing.T) {
 	if !errors.Is(getErr, blob.ErrUnavailable) {
 		t.Errorf("Get error = %v, want ErrUnavailable", getErr)
 	}
-	if strings.Contains(getErr.Error(), endpoint) || strings.Contains(getErr.Error(), bucket) {
-		t.Errorf("Get error leaks the endpoint or bucket: %v", getErr)
-	}
+	apphosttest.NoSecretLeaksInError(t, getErr, []byte(endpoint), []byte(bucket))
 
 	putErr := store.Put(ctx, key, []byte("bundle"))
 	if putErr == nil {
@@ -219,7 +217,5 @@ func TestS3blobErrorsHideURL(t *testing.T) {
 	if !errors.Is(putErr, blob.ErrUnavailable) {
 		t.Errorf("Put error = %v, want ErrUnavailable", putErr)
 	}
-	if strings.Contains(putErr.Error(), endpoint) || strings.Contains(putErr.Error(), bucket) {
-		t.Errorf("Put error leaks the endpoint or bucket: %v", putErr)
-	}
+	apphosttest.NoSecretLeaksInError(t, putErr, []byte(endpoint), []byte(bucket))
 }

@@ -88,7 +88,7 @@ func assertSyncedTempFile(t *testing.T, rec *recorder, key blob.Key) {
 func assertErrorHidesCanaries(t *testing.T, err error, canaries ...string) {
 	t.Helper()
 	for _, canary := range canaries {
-		apphosttest.NoSecretLeaksInAnyRendering(t, err, []byte(canary))
+		apphosttest.NoSecretLeaksInError(t, err, []byte(canary))
 	}
 }
 
