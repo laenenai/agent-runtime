@@ -50,6 +50,14 @@ func NewExpiredClientCert(t *testing.T) (tls.Certificate, string) {
 	return pinnedClientCertificate(t, now.Add(-3*time.Hour), now.Add(-time.Hour))
 }
 
+// NewNotYetValidClientCert returns a pinned client certificate whose validity
+// starts in the future, and its pin.
+func NewNotYetValidClientCert(t *testing.T) (tls.Certificate, string) {
+	t.Helper()
+	now := time.Now()
+	return pinnedClientCertificate(t, now.Add(time.Hour), now.Add(3*time.Hour))
+}
+
 func pinnedClientCertificate(t *testing.T, notBefore, notAfter time.Time) (tls.Certificate, string) {
 	t.Helper()
 	certificate := newCertificate(t, "", x509.ExtKeyUsageClientAuth, notBefore, notAfter)
