@@ -298,10 +298,10 @@ for text in \
   'apply -f "$rendered"' \
   'get statefulset,deployments,jobs,pods -o wide' \
   'subjectAltName = DNS:agent-runtime.home.laenen.ai' \
-  'create_secret input-age-identity' \
-  'lab_run 60s mise exec -- go run ./scripts/lab-age-keygen "$secret_work/input-age-identity.key"' \
   'reusing the existing' \
-  'delete every member together to regenerate'; do
+  '. scripts/lib/lab-deploy.sh || exit 1' \
+  'lab_ensure_age_identity "$secret_work/input-age-identity.key"' \
+  'mise exec -- go run ./scripts/lab-age-keygen "$secret_work/input-age-identity.key"'; do
   require_literal "$runtime_deploy" "$text"
 done
 # The LiteLLM model key is never a deploy parameter: it lives in OpenBao
@@ -332,6 +332,225 @@ for file in "$runtime_lab_dir"/[a-z]*.yaml; do
   fi
 done
 
+# The deploy script's decision helpers live in scripts/lib/lab-deploy.sh so
+# they can be run, not just string-pinned: the deploy script sources that
+# same file, and the probes below source it here and drive the real functions
+# with fixtures and stub tools only — no cluster, no real kubectl, no real
+# generator, no key material printed.
+runtime_lib=scripts/lib/lab-deploy.sh
+# The extraction must not change the guarded behaviour: the moved decision
+# lines keep their pins, against the lib that now owns them.
+# shellcheck disable=SC2016
+for text in \
+  'delete every member together to regenerate' \
+  'require_group input-age-identity' \
+  'lab_run 60s "$@"' \
+  'create_secret input-age-identity "f:input-age-identity.key=$dest"' \
+  'reusing the existing input age identity' \
+  'grep -Fq -- "image: $pinned" "$rendered"'; do
+  require_literal "$runtime_lib" "$text"
+done
+for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '--from-literal' 'LITELLM_API_KEY' 'delete namespace'; do
+  forbid_literal "$runtime_lib" "$text"
+done
+# The helpers must exist and source: bash 3.2 leaves a script whose `.`
+# target is missing with status 0, so an unsourcable lib is made an explicit
+# failure here — otherwise every probe below would silently not run under a
+# green exit code.
+if [ ! -f "$runtime_lib" ]; then
+  err "$runtime_lib is missing: the deploy helpers must live there"
+  exit 1
+fi
+# shellcheck source=/dev/null
+. "$runtime_lib" || exit 1
+
+# The rendered-digest decision: a rendered file that carries
+# image: <repo>@<digest> for every pinned ref passes; a missing ref, a wrong
+# digest, the committed build-first placeholder (whether the rendered file or
+# the sourced digest env still carries it) and an unpinned ref each fail. The
+# variables mirror scripts/lab-runtime-build-push.sh's digests env format.
+digest_repo=zot.home.laenen.ai/agent-runtime
+digest_tag=lab-r0
+d_runtime=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+d_apigw=sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+d_toolsd=sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+d_ops=sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd
+d_restate=sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+d_wrong=sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+RUNTIME_IMAGE="$digest_repo/runtime:$digest_tag@$d_runtime"
+APIGW_IMAGE="$digest_repo/apigw:$digest_tag@$d_apigw"
+TOOLSD_IMAGE="$digest_repo/toolsd:$digest_tag@$d_toolsd"
+LAB_OPS_IMAGE="$digest_repo/lab-ops:$digest_tag@$d_ops"
+RESTATE_IMAGE="$digest_repo/restate:1.8.1@$d_restate"
+digest_vars=(RUNTIME_IMAGE APIGW_IMAGE TOOLSD_IMAGE LAB_OPS_IMAGE RESTATE_IMAGE)
+digest_probe() {
+  # digest_probe <pass|fail> <rendered>: runs the real digest check against
+  # the rendered fixture and reports a disagreeing outcome through err(). The
+  # check's own stderr is captured, so a green probe prints nothing.
+  local want="$1" rendered="$2" out status
+  set +e
+  out="$(lab_rendered_digests_ok "$rendered" "${digest_vars[@]}" 2>&1)"
+  status=$?
+  set -e
+  if [ "$want" = pass ] && [ "$status" -ne 0 ]; then
+    err "the rendered-digest check refused a fully pinned rendered file: $out"
+  elif [ "$want" = fail ] && [ "$status" -eq 0 ]; then
+    err "the rendered-digest check accepted $(basename "$rendered")"
+  fi
+}
+digest_pinned="$test_work/digests-pinned.yaml"
+cat > "$digest_pinned" <<EOF
+image: $digest_repo/runtime@$d_runtime
+image: $digest_repo/apigw@$d_apigw
+image: $digest_repo/toolsd@$d_toolsd
+image: $digest_repo/lab-ops@$d_ops
+image: $digest_repo/restate@$d_restate
+EOF
+digest_probe pass "$digest_pinned"
+digest_missing="$test_work/digests-missing-ref.yaml"
+grep -vF "image: $digest_repo/restate@" "$digest_pinned" > "$digest_missing"
+digest_probe fail "$digest_missing"
+digest_wrong="$test_work/digests-wrong-digest.yaml"
+sed "s/$d_restate/$d_wrong/" "$digest_pinned" > "$digest_wrong"
+digest_probe fail "$digest_wrong"
+digest_placeholder="$test_work/digests-placeholder.yaml"
+sed "s/$d_restate/sha256:build-first/" "$digest_pinned" > "$digest_placeholder"
+digest_probe fail "$digest_placeholder"
+RESTATE_IMAGE="$digest_repo/restate:1.8.1@sha256:build-first"
+digest_probe fail "$digest_pinned"
+RESTATE_IMAGE="$digest_repo/restate:1.8.1"
+digest_probe fail "$digest_pinned"
+RESTATE_IMAGE="$digest_repo/restate:1.8.1@$d_restate"
+
+# The generated-group decision: with a stub kubectl on PATH that reports the
+# input-age-identity Secret as existing, the generator must not run and no new
+# identity file may be produced; with the stub reporting it missing, the
+# generator must run exactly once. The stub kubectl answers from marker files
+# and never contacts a cluster; the generator stub records its calls and
+# writes a stand-in identity, so no real key material is ever involved.
+age_stub_bin="$test_work/age-stub-bin"
+age_stub_state="$test_work/age-stub-state"
+age_probe_work="$test_work/age-probe"
+mkdir -p "$age_stub_bin" "$age_stub_state" "$age_probe_work"
+cat > "$age_stub_bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+# Test stub: answers the deploy helpers' kubectl steps from marker files in
+# $LAB_KUBECTL_STUB_STATE. It never contacts a cluster.
+set -euo pipefail
+state="${LAB_KUBECTL_STUB_STATE:?LAB_KUBECTL_STUB_STATE is required}"
+verb=
+for arg in "$@"; do
+  case "$arg" in
+    get|create|apply) verb="$arg" ;;
+  esac
+done
+case "$verb" in
+  get)
+    name=
+    prev=
+    for arg in "$@"; do
+      if [ "$prev" = secret ]; then name="$arg"; fi
+      prev="$arg"
+    done
+    case "$name" in
+      ''|*[!a-z0-9-]*)
+        echo 'kubectl stub: refusing an invalid secret name' >&2
+        exit 1
+        ;;
+    esac
+    if [ -e "$state/$name" ]; then
+      echo "secret/$name"
+    fi
+    ;;
+  create)
+    echo 'apiVersion: v1'
+    echo 'kind: Secret'
+    ;;
+  apply)
+    cat >/dev/null
+    ;;
+  *)
+    echo 'kubectl stub: unsupported invocation' >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod 700 "$age_stub_bin/kubectl"
+cat > "$age_stub_bin/age-generator-stub" <<'EOF'
+#!/usr/bin/env bash
+# Test stub: records one line per call (never key material) and writes a
+# stand-in identity so the create step has a file to read.
+set -euo pipefail
+calls="${AGE_GENERATOR_STUB_CALLS:?AGE_GENERATOR_STUB_CALLS is required}"
+dest="${1:?the generator stub needs the destination path}"
+printf 'generator call: %s\n' "$dest" >> "$calls"
+printf 'AGE-SECRET-KEY-1STANDIN\n' > "$dest"
+EOF
+chmod 700 "$age_stub_bin/age-generator-stub"
+cat > "$age_probe_work/age-identity-probe.sh" <<'EOF'
+#!/usr/bin/env bash
+# Behavioural probe for the deploy script's generated-group decision: it
+# sources the real helpers and drives them with the stub kubectl and the stub
+# generator only. No cluster, no real kubectl, no real key material.
+set -euo pipefail
+repo="$1"
+stub_bin="$2"
+state="$3"
+work="$4"
+cd "$repo"
+export PATH="$stub_bin:$PATH"
+export LAB_KUBECTL_STUB_STATE="$state"
+export AGE_GENERATOR_STUB_CALLS="$work/generator-calls"
+# shellcheck source=/dev/null
+. scripts/lab-timeout.sh
+lab_timeout_init
+# shellcheck source=/dev/null
+. scripts/lib/lab-deploy.sh
+kube=(kubectl --kubeconfig "$work/absent-kubeconfig" --request-timeout=20s)
+namespace=agent-runtime-lab
+say() { :; }
+umask 077
+
+# The Secret exists: no generator call, no identity file.
+rm -f "$AGE_GENERATOR_STUB_CALLS" "$work/existing-identity.key"
+touch "$state/input-age-identity"
+lab_ensure_age_identity "$work/existing-identity.key" \
+  "$stub_bin/age-generator-stub" "$work/existing-identity.key"
+if [ -e "$AGE_GENERATOR_STUB_CALLS" ]; then
+  echo 'age identity probe: the generator ran although the Secret exists' >&2
+  exit 1
+fi
+if [ -e "$work/existing-identity.key" ]; then
+  echo 'age identity probe: an identity file was produced although the Secret exists' >&2
+  exit 1
+fi
+
+# The Secret is missing: exactly one generator call, one identity file.
+rm -f "$AGE_GENERATOR_STUB_CALLS" "$work/missing-identity.key" "$state/input-age-identity"
+lab_ensure_age_identity "$work/missing-identity.key" \
+  "$stub_bin/age-generator-stub" "$work/missing-identity.key"
+if [ ! -s "$AGE_GENERATOR_STUB_CALLS" ]; then
+  echo 'age identity probe: the generator did not run although the Secret is missing' >&2
+  exit 1
+fi
+generator_calls="$(grep -c . "$AGE_GENERATOR_STUB_CALLS" || true)"
+if [ "$generator_calls" -ne 1 ]; then
+  echo "age identity probe: the generator ran $generator_calls times, want exactly one" >&2
+  exit 1
+fi
+if [ ! -s "$work/missing-identity.key" ]; then
+  echo 'age identity probe: the generator produced no identity file' >&2
+  exit 1
+fi
+EOF
+set +e
+age_probe_output="$(bash "$age_probe_work/age-identity-probe.sh" \
+  "$PWD" "$age_stub_bin" "$age_stub_state" "$age_probe_work" 2>&1)"
+age_probe_status=$?
+set -e
+if [ "$age_probe_status" -ne 0 ]; then
+  err "the input age identity generated-group probe failed: $age_probe_output"
+fi
 
 manifest=deploy/k8s/sandboxd/sandboxd-daemonset.yaml
 require_literal "$manifest" 'name: openobserve-otlp'
@@ -446,7 +665,8 @@ fi
 
 if ! mise exec -- go run ./scripts/labguards commands \
   scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh \
-  scripts/lab-finalize-measure.sh scripts/lab-runtime-build-push.sh scripts/lab-runtime-deploy.sh; then
+  scripts/lab-finalize-measure.sh scripts/lab-runtime-build-push.sh scripts/lab-runtime-deploy.sh \
+  scripts/lib/lab-deploy.sh; then
   err 'a kubectl, docker or buildx invocation lacks its own timeout'
 fi
 

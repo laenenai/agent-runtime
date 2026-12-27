@@ -17,6 +17,13 @@ cd "$(dirname "$0")/.."
 # shellcheck source=/dev/null
 . scripts/lab-timeout.sh
 lab_timeout_init
+# The decision helpers (secret_exists, require_group, create_secret, the
+# input age identity's generate-only-if-missing decision and the rendered
+# digest check) live here so their behaviour is tested, not just pinned.
+# `|| exit 1`: bash 3.2 leaves a script whose `.` target is missing with
+# status 0; a failed source must fail the deploy loudly.
+# shellcheck source=/dev/null
+. scripts/lib/lab-deploy.sh || exit 1
 umask 077
 
 KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
@@ -74,55 +81,6 @@ trap 'rm -rf "$secret_work"' EXIT
 
 stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 say() { echo "[$(stamp)] lab runtime deploy: $*"; }
-
-# secret_exists reports whether the namespace already holds secret $1.
-secret_exists() {
-  local found
-  found="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret "$1" -o name --ignore-not-found)"
-  [ -n "$found" ]
-}
-
-# require_group refuses a partially generated group: an existing member means
-# the group was provisioned once and must be deleted whole to rotate.
-require_group() {
-  local present=0 absent=0 name
-  for name in "$@"; do
-    if secret_exists "$name"; then
-      present=$((present + 1))
-    else
-      absent=$((absent + 1))
-    fi
-  done
-  if [ "$present" -ne 0 ] && [ "$absent" -ne 0 ]; then
-    echo "lab runtime deploy: refusing a partial group ($*); delete every member together to regenerate" >&2
-    exit 1
-  fi
-  [ "$present" -eq 0 ]
-}
-
-# create_secret applies one Secret through stdin, from files only: a Secret
-# value never travels in argv, not even inside a kubectl invocation. File
-# arguments carry an f: marker (key=path), env-file arguments an e: marker
-# (one KEY=VALUE line per entry). Every file lives in the trap-cleaned work
-# dir and is 0600 by the umask.
-create_secret() {
-  local name="$1"
-  shift
-  local args=()
-  local arg
-  for arg in "$@"; do
-    case "$arg" in
-      f:*) args+=(--from-file="${arg#f:}") ;;
-      e:*) args+=(--from-env-file="${arg#e:}") ;;
-      *)
-        echo "lab runtime deploy: create_secret $name: unmarked argument" >&2
-        exit 1
-        ;;
-    esac
-  done
-  lab_run 30s "${kube[@]}" -n "$namespace" create secret generic "$name" \
-    "${args[@]}" --dry-run=client -o yaml | lab_run 60s "${kube[@]}" apply -f - >/dev/null
-}
 
 # ---------------------------------------------------------------- deploy params
 say "storing the LiteLLM deploy parameter (the value is never printed)"
@@ -303,34 +261,17 @@ fi
 # redeploys, like the other groups. age-keygen is not a declared mise tool,
 # so it comes from the repo's own go helper, which writes it straight into
 # a 0600 file in the trap-cleaned work dir: never printed, never argv.
-if require_group input-age-identity; then
-  say "generating the input age identity"
-  lab_run 60s mise exec -- go run ./scripts/lab-age-keygen "$secret_work/input-age-identity.key"
-  create_secret input-age-identity "f:input-age-identity.key=$secret_work/input-age-identity.key"
-else
-  say "reusing the existing input age identity"
-fi
+lab_ensure_age_identity "$secret_work/input-age-identity.key" \
+  mise exec -- go run ./scripts/lab-age-keygen "$secret_work/input-age-identity.key"
 
 # ---------------------------------------------------------------- render + guard
 say "rendering the manifests"
 lab_run 30s "${kube[@]}" kustomize deploy/k8s/agent-runtime-lab > "$rendered"
 # The committed kustomization must carry exactly the digests of the last build.
-for var in RUNTIME_IMAGE APIGW_IMAGE TOOLSD_IMAGE LAB_OPS_IMAGE RESTATE_IMAGE; do
-  ref="${!var}"
-  case "$ref" in
-    *@sha256:*) ;;
-    *) echo "lab runtime deploy: $var is not digest-pinned" >&2; exit 1 ;;
-  esac
-  # kustomize renders a digest-pinned image as <repo>@<digest>, dropping the
-  # tag, so compare the repository and digest, not the build's tag@digest.
-  repo="${ref%%@*}"
-  repo="${repo%:*}"
-  pinned="$repo@${ref#*@}"
-  if ! grep -Fq -- "image: $pinned" "$rendered"; then
-    echo "lab runtime deploy: the rendered manifests do not carry $var; run scripts/lab-runtime-build-push.sh and commit the kustomization" >&2
-    exit 1
-  fi
-done
+if ! lab_rendered_digests_ok "$rendered" \
+  RUNTIME_IMAGE APIGW_IMAGE TOOLSD_IMAGE LAB_OPS_IMAGE RESTATE_IMAGE; then
+  exit 1
+fi
 say "running the manifest guard"
 if ! lab_run 2m mise exec -- go run ./scripts/labguards manifest "$rendered" deploy/k8s/agent-runtime-lab; then
   echo 'lab runtime deploy: raw or rendered manifests violate their structural invariants' >&2
