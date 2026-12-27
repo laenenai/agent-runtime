@@ -173,7 +173,7 @@ fi
 while IFS= read -r file; do
   # Comment lines are stripped first: the bans are about references and
   # values, and the manifests legitimately explain the ban in comments.
-  for text in 'OPENBAO_TOKEN' 'DEV_AUTH' ':latest' 'namespace: sandboxd-lab'; do
+  for text in 'OPENBAO_TOKEN' 'DEV_AUTH' ':latest' 'namespace: sandboxd-lab' 'LITELLM_API_KEY'; do
     if grep -v '^[[:space:]]*#' "$file" | grep -Fq -- "$text"; then
       err "$file must not contain: $text"
     fi
@@ -242,7 +242,7 @@ for text in \
   '--push'; do
   require_literal "$runtime_build" "$text"
 done
-for text in 'heavy-lock.sh' 'heavy_acquire' 'docker push' '--load' 'docker pull'; do
+for text in 'heavy-lock.sh' 'heavy_acquire' 'docker push' '--load' 'docker pull' '--from-literal'; do
   forbid_literal "$runtime_build" "$text"
 done
 
@@ -280,7 +280,12 @@ for text in \
   'delete every member together to regenerate'; do
   require_literal "$runtime_deploy" "$text"
 done
-for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '-o yaml" | cat' 'delete namespace' 'apply -f deploy/k8s/agent-runtime-lab/namespace' 'openobserve-otlp'; do
+# The LiteLLM model key is never a deploy parameter: it lives in OpenBao
+# (litellm_key_ref: model-keys/lab-app) and no script or manifest may carry
+# LITELLM_API_KEY. A Secret value never travels in argv: --from-literal is
+# banned outright, so every value reaches kubectl through a 0600 file in the
+# trap-cleaned work dir.
+for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '-o yaml" | cat' 'delete namespace' 'apply -f deploy/k8s/agent-runtime-lab/namespace' 'openobserve-otlp' '--from-literal' 'LITELLM_API_KEY'; do
   forbid_literal "$runtime_deploy" "$text"
 done
 # The issuer and operator pins are deploy-time values: placeholders are the

@@ -100,10 +100,11 @@ require_group() {
   [ "$present" -eq 0 ]
 }
 
-# create_secret applies one Secret from files and literals through stdin.
-# Literal arguments carry an l: marker, file arguments an f: marker: a literal
-# value may itself contain slashes (an https URL does), so the shape of the
-# value can never decide how kubectl receives it.
+# create_secret applies one Secret through stdin, from files only: a Secret
+# value never travels in argv, not even inside a kubectl invocation. File
+# arguments carry an f: marker (key=path), env-file arguments an e: marker
+# (one KEY=VALUE line per entry). Every file lives in the trap-cleaned work
+# dir and is 0600 by the umask.
 create_secret() {
   local name="$1"
   shift
@@ -111,8 +112,8 @@ create_secret() {
   local arg
   for arg in "$@"; do
     case "$arg" in
-      l:*) args+=(--from-literal="${arg#l:}") ;;
       f:*) args+=(--from-file="${arg#f:}") ;;
+      e:*) args+=(--from-env-file="${arg#e:}") ;;
       *)
         echo "lab runtime deploy: create_secret $name: unmarked argument" >&2
         exit 1
@@ -124,12 +125,13 @@ create_secret() {
 }
 
 # ---------------------------------------------------------------- deploy params
-say "storing the LiteLLM deploy parameters (values are never printed)"
-if [ -n "${LITELLM_API_KEY:-}" ]; then
-  create_secret litellm-config "l:LITELLM_URL=$LITELLM_URL" "l:LITELLM_API_KEY=$LITELLM_API_KEY"
-else
-  create_secret litellm-config "l:LITELLM_URL=$LITELLM_URL"
-fi
+say "storing the LiteLLM deploy parameter (the value is never printed)"
+# The model key is not a deploy parameter: the lab-app issuer entry's
+# litellm_key_ref names model-keys/lab-app, which the runtime reads from
+# OpenBao with its own identity. Only the URL travels, through a 0600 file in
+# the trap-cleaned work dir.
+printf 'LITELLM_URL=%s\n' "$LITELLM_URL" > "$secret_work/litellm-config.env"
+create_secret litellm-config "e:$secret_work/litellm-config.env"
 
 # ---------------------------------------------------------------- NATS identity
 # The runtime reuses the sandboxd lab's NATS (TLS, CORE/KEYS/SKILLS accounts).
@@ -194,13 +196,17 @@ EOF
   issue_client_cert lab-operator
   issue_client_cert lab-app
   cert_pin() { "$openssl_bin" x509 -in "$1" -outform DER | sha256sum | awk '{print $1}'; }
+  # The pins are public material, but the no-argv rule is absolute: every
+  # Secret value reaches kubectl through a file.
+  printf '%s' "$(cert_pin "$secret_work/lab-operator.crt")" > "$secret_work/operator_client_cert_sha256"
+  printf '%s' "$(cert_pin "$secret_work/lab-app.crt")" > "$secret_work/lab_app_client_cert_sha256"
   create_secret apigw-tls \
     "f:tls.crt=$secret_work/tls.crt" \
     "f:tls.key=$secret_work/server.key" \
     "f:ca.crt=$secret_work/ca.pem"
   create_secret lab-pins \
-    "l:operator_client_cert_sha256=$(cert_pin "$secret_work/lab-operator.crt")" \
-    "l:lab_app_client_cert_sha256=$(cert_pin "$secret_work/lab-app.crt")"
+    "f:operator_client_cert_sha256=$secret_work/operator_client_cert_sha256" \
+    "f:lab_app_client_cert_sha256=$secret_work/lab_app_client_cert_sha256"
   # The client pairs stay in the namespace for the operator and the lab test
   # app to present; they are the only copy.
   create_secret lab-operator-client \
@@ -242,8 +248,9 @@ while n:
 print("1" * zeros + out)
 '
   )"
+  printf '%s' "publickeyv1_$public_key" > "$secret_work/restate-identity-publickey"
   create_secret restate-identity "f:identity.pem=$secret_work/identity.pem"
-  create_secret restate-identity-public "l:publickey=publickeyv1_$public_key"
+  create_secret restate-identity-public "f:publickey=$secret_work/restate-identity-publickey"
 else
   say "reusing the existing Restate identity"
 fi

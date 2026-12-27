@@ -140,18 +140,16 @@ spec:
               value: qwen3.6-35b=local,qwen3.6-35b-extract=local
             # The LiteLLM URL is a deploy parameter: it is set in the
             # environment of scripts/lab-runtime-deploy.sh and reaches this
-            # pod only through the litellm-config Secret the script creates.
+            # pod only through the litellm-config Secret the script creates,
+            # from a 0600 file in its trap-cleaned work dir. The model key
+            # is not a deploy parameter at all: the lab-app issuer entry's
+            # litellm_key_ref names model-keys/lab-app, which this process
+            # reads from OpenBao with its own identity.
             - name: LITELLM_URL
               valueFrom:
                 secretKeyRef:
                   name: litellm-config
                   key: LITELLM_URL
-            - name: LITELLM_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: litellm-config
-                  key: LITELLM_API_KEY
-                  optional: true
             # The guest image the existing sandboxd-lab node serves.
             - name: SANDBOX_IMAGE
               value: base
