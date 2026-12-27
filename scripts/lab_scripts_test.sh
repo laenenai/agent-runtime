@@ -219,6 +219,23 @@ for text in \
 done
 forbid_literal "$runtime_lab_dir/apigw-lb-ip.patch.yaml" 'loadBalancerIP'
 
+# The input age identity: one Secret (input-age-identity), staged 0600 by the
+# existing stage init containers into both worker pods at the same path,
+# with INPUT_AGE_IDENTITY_FILE naming it. The runtime publishes the
+# recipient at /.well-known/age-recipient and apigw opens the inputs the app
+# encrypted to that recipient, so both must read one identity, never
+# per-process ephemerals; the labguards positive audit holds the rendered
+# stream to it, and these pins hold the committed staging lines to it.
+for file in "$runtime_lab_dir/runtime-deployment.yaml" "$runtime_lab_dir/apigw-deployment.yaml"; do
+  for text in \
+    'install -m 0600 /secrets/age/input-age-identity.key /etc/agent-runtime/keys/input-age-identity.key' \
+    'name: INPUT_AGE_IDENTITY_FILE' \
+    'value: /etc/agent-runtime/keys/input-age-identity.key' \
+    'secretName: input-age-identity'; do
+    require_literal "$file" "$text"
+  done
+done
+
 # The builder is scripts/lab-build-push.sh's, and this script uses it strictly
 # read-only: no Namespace apply, no buildx create/rm, no --bootstrap.
 for text in \
@@ -281,6 +298,8 @@ for text in \
   'apply -f "$rendered"' \
   'get statefulset,deployments,jobs,pods -o wide' \
   'subjectAltName = DNS:agent-runtime.home.laenen.ai' \
+  'create_secret input-age-identity' \
+  'lab_run 60s mise exec -- go run ./scripts/lab-age-keygen "$secret_work/input-age-identity.key"' \
   'reusing the existing' \
   'delete every member together to regenerate'; do
   require_literal "$runtime_deploy" "$text"
@@ -386,6 +405,44 @@ case "$login_output" in
   *'<login> <zot.home.laenen.ai> <-u> <admin> <--password-stdin>'*) ;;
   *) err "Zot login did not use docker --password-stdin: $login_output" ;;
 esac
+
+# The identity generator itself: scripts/lab-age-keygen writes exactly one
+# identity to the file it is given and prints nothing — the identity never
+# reaches stdout, stderr, argv or a log — and every run must generate a
+# fresh identity. This fails when the helper is absent, when it prints
+# anything, when its file is not an age identity, or when two runs agree.
+age_key="$test_work/input-age-identity.key"
+age_err="$test_work/age-generator.err"
+set +e
+age_output="$(mise exec -- go run ./scripts/lab-age-keygen "$age_key" 2>"$age_err" </dev/null)"
+age_status=$?
+set -e
+age_stderr="$(cat "$age_err")"
+if [ "$age_status" -ne 0 ]; then
+  err "the age identity generator failed with status $age_status"
+fi
+if [ -n "$age_output" ] || [ -n "$age_stderr" ]; then
+  err 'the age identity generator printed something; it must be silent'
+fi
+if [ -s "$age_key" ]; then
+  case "$(head -n1 "$age_key")" in
+    AGE-SECRET-KEY-1*) ;;
+    *) err 'the generated file is not an age identity' ;;
+  esac
+else
+  err 'the age identity generator wrote no identity file'
+fi
+age_identity="$(cat "$age_key" 2>/dev/null || true)"
+if [ -n "$age_identity" ]; then
+  case "$age_output$age_stderr" in
+    *"$age_identity"*) err 'the age identity generator printed the identity' ;;
+  esac
+fi
+if ! mise exec -- go run ./scripts/lab-age-keygen "$test_work/age-identity-second.key" >/dev/null 2>&1; then
+  err 'the second age identity generation failed'
+elif cmp -s "$age_key" "$test_work/age-identity-second.key"; then
+  err 'two generator runs produced the same identity; every run must generate a fresh one'
+fi
 
 if ! mise exec -- go run ./scripts/labguards commands \
   scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh \
