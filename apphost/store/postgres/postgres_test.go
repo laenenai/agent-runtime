@@ -12,6 +12,8 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 
+	"github.com/laenenai/agent-runtime/apphost/apphosttest"
+	apphostconfig "github.com/laenenai/agent-runtime/apphost/config"
 	"github.com/laenenai/agent-runtime/apphost/domain"
 	"github.com/laenenai/agent-runtime/apphost/store"
 	"github.com/laenenai/agent-runtime/apphost/store/postgres/pgtest"
@@ -30,6 +32,13 @@ var (
 
 func TestPostgresStoreConforms(t *testing.T) {
 	storetestRun(t)
+}
+
+func TestConfigNoSecretLeaksInAnyRendering(t *testing.T) {
+	material := []byte("postgres://user:postgres-config-canary@db.invalid/private")
+	cfg := Config{DSN: apphostconfig.NewDSN(string(material))}
+	apphosttest.NoSecretLeaksInAnyRendering(t, cfg, material)
+	apphosttest.RendersOnlyARedactionMarker(t, cfg)
 }
 
 func TestMigrationsApplyForwardOnFreshDatabase(t *testing.T) {
