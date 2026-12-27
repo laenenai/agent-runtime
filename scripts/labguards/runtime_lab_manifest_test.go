@@ -7,10 +7,11 @@ import (
 
 // runtimeLabRendered mirrors the shape kustomize produces for the runtime lab
 // manifests after a build: every image digest-pinned, the three
-// ServiceAccounts, the Restate StatefulSet, the runtime Deployment with its
-// key-staging init container, one config Job, and the apigw LoadBalancer
-// Service with the Cilium LB-IPAM address claim the kustomize patch adds. It
-// exercises every audit the agent-runtime-lab policy adds.
+// ServiceAccounts, the Restate StatefulSet, the runtime and apigw Deployments
+// with their OpenBao logins and projected, expiring tokens, one config Job,
+// and the apigw LoadBalancer Service with the Cilium LB-IPAM address claim
+// the kustomize patch adds. It exercises every audit the agent-runtime-lab
+// policy adds.
 const runtimeLabRendered = `apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -92,6 +93,18 @@ spec:
                 secretKeyRef:
                   name: restate-identity-public
                   key: publickey
+            - name: OPENBAO_ADDR
+              value: https://192.168.10.243:8200
+            - name: OPENBAO_AUTH
+              value: kubernetes
+            - name: OPENBAO_K8S_MOUNT
+              value: kubernetes-pn55
+            - name: OPENBAO_K8S_ROLE
+              value: ar-runtime
+            - name: OPENBAO_CACERT
+              value: /etc/agent-runtime/openbao/ca.crt
+            - name: OPENBAO_TRANSIT_MOUNT
+              value: ar-transit
           envFrom:
             - secretRef:
                 name: litellm-config
@@ -108,6 +121,45 @@ spec:
         - name: caller-keys
           secret:
             secretName: caller-keys-runtime
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      serviceAccountName: apigw
+      containers:
+        - name: apigw
+          image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0@sha256:6666666666666666666666666666666666666666666666666666666666666666
+          env:
+            - name: OPENBAO_ADDR
+              value: https://192.168.10.243:8200
+            - name: OPENBAO_AUTH
+              value: kubernetes
+            - name: OPENBAO_K8S_MOUNT
+              value: kubernetes-pn55
+            - name: OPENBAO_K8S_ROLE
+              value: ar-apigw
+            - name: OPENBAO_CACERT
+              value: /etc/agent-runtime/openbao/ca.crt
+            - name: OPENBAO_TRANSIT_MOUNT
+              value: ar-transit
+      volumes:
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
 ---
 apiVersion: batch/v1
 kind: Job
@@ -171,11 +223,30 @@ spec:
         - name: runtime
           image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0
           env:
+            - name: OPENBAO_ADDR
+              value: https://192.168.10.243:8200
+            - name: OPENBAO_AUTH
+              value: kubernetes
+            - name: OPENBAO_K8S_MOUNT
+              value: kubernetes-pn55
+            - name: OPENBAO_K8S_ROLE
+              value: ar-runtime
+            - name: OPENBAO_CACERT
+              value: /etc/agent-runtime/openbao/ca.crt
+            - name: OPENBAO_TRANSIT_MOUNT
+              value: ar-transit
             - name: NATS_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: nats-accounts
                   key: NATS_RUNTIME_PASSWORD
+      volumes:
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
 `,
 	// The raw apigw file ships only the Service's raw half: the address
 	// claim arrives at render time through the kustomize patch, which is
@@ -187,6 +258,39 @@ metadata:
   namespace: agent-runtime-lab
 spec:
   type: LoadBalancer
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+spec:
+  template:
+    spec:
+      serviceAccountName: apigw
+      containers:
+        - name: apigw
+          image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0
+          env:
+            - name: OPENBAO_ADDR
+              value: https://192.168.10.243:8200
+            - name: OPENBAO_AUTH
+              value: kubernetes
+            - name: OPENBAO_K8S_MOUNT
+              value: kubernetes-pn55
+            - name: OPENBAO_K8S_ROLE
+              value: ar-apigw
+            - name: OPENBAO_CACERT
+              value: /etc/agent-runtime/openbao/ca.crt
+            - name: OPENBAO_TRANSIT_MOUNT
+              value: ar-transit
+      volumes:
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
 `,
 	"apply-issuers-job.yaml": `apiVersion: batch/v1
 kind: Job
@@ -467,6 +571,69 @@ spec:
 			name:     "rendered apigw not a LoadBalancer",
 			rendered: mutateRuntimeLab("spec:\n  type: LoadBalancer\n", "spec:\n  type: ClusterIP\n"),
 			want:     `rendered: Service/apigw is not a LoadBalancer Service, but the agent-runtime-lab policy requires the public gateway to stay one`,
+		},
+		{
+			name:     "rendered apigw without its OpenBao role",
+			rendered: mutateRuntimeLab("            - name: OPENBAO_K8S_ROLE\n              value: ar-apigw\n", ""),
+			want:     `rendered: Deployment/apigw sets OPENBAO_K8S_ROLE="", want "ar-apigw"`,
+		},
+		{
+			name:     "rendered apigw claiming the runtime's OpenBao role",
+			rendered: mutateRuntimeLab("              value: ar-apigw", "              value: ar-runtime"),
+			want:     `rendered: Deployment/apigw sets OPENBAO_K8S_ROLE="ar-runtime", want "ar-apigw"`,
+		},
+		{
+			name:     "raw apigw claiming the runtime's OpenBao role",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"value: ar-apigw", "value: ar-runtime", 1),
+			}),
+			want: `apigw-deployment.yaml: Deployment/apigw sets OPENBAO_K8S_ROLE="ar-runtime", want "ar-apigw"`,
+		},
+		{
+			name:     "rendered runtime without its OpenBao CA cert",
+			rendered: mutateRuntimeLab("            - name: OPENBAO_CACERT\n              value: /etc/agent-runtime/openbao/ca.crt\n", ""),
+			want:     `rendered: Deployment/runtime sets no OPENBAO_CACERT; the OpenBao Kubernetes login requires it`,
+		},
+		{
+			name:     "raw runtime without its OpenBao CA cert",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"runtime-deployment.yaml": strings.Replace(runtimeLabRaw["runtime-deployment.yaml"],
+					"            - name: OPENBAO_CACERT\n              value: /etc/agent-runtime/openbao/ca.crt\n", "", 1),
+			}),
+			want: `runtime-deployment.yaml: Deployment/runtime sets no OPENBAO_CACERT; the OpenBao Kubernetes login requires it`,
+		},
+		{
+			name:     "rendered runtime without its OpenBao address",
+			rendered: mutateRuntimeLab("            - name: OPENBAO_ADDR\n              value: https://192.168.10.243:8200\n", ""),
+			want:     `rendered: Deployment/runtime sets no OPENBAO_ADDR; the OpenBao Kubernetes login requires it`,
+		},
+		{
+			name:     "rendered runtime with a non-Kubernetes OpenBao auth method",
+			rendered: mutateRuntimeLab("              value: kubernetes\n", "              value: userpass\n"),
+			want:     `rendered: Deployment/runtime sets OPENBAO_AUTH="userpass", want "kubernetes"`,
+		},
+		{
+			name:     "rendered runtime pointing at another Kubernetes auth mount",
+			rendered: mutateRuntimeLab("              value: kubernetes-pn55\n", "              value: kubernetes-dev\n"),
+			want:     `rendered: Deployment/runtime sets OPENBAO_K8S_MOUNT="kubernetes-dev", want "kubernetes-pn55"`,
+		},
+		{
+			name:     "rendered runtime with a foreign transit mount",
+			rendered: mutateRuntimeLab("              value: ar-transit\n", "              value: transit\n"),
+			want:     `rendered: Deployment/runtime sets OPENBAO_TRANSIT_MOUNT="transit", want "ar-transit"`,
+		},
+		{
+			name:     "rendered apigw running under the runtime's ServiceAccount",
+			rendered: mutateRuntimeLab("      serviceAccountName: apigw", "      serviceAccountName: runtime"),
+			want:     `rendered: Deployment/apigw runs under serviceAccountName "runtime", want "apigw"`,
+		},
+		{
+			name:     "rendered runtime's projected token without an expiry",
+			rendered: mutateRuntimeLab("                  expirationSeconds: 3600\n", ""),
+			want:     `rendered: Deployment/runtime mounts no projected ServiceAccount token with an expirationSeconds; the OpenBao login needs the pod's own expiring credential`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

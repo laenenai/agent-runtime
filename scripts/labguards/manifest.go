@@ -50,6 +50,11 @@ type labPolicy struct {
 	// Service is the named one, and the rendered form of that Service must
 	// carry exactly the required address claim.
 	services *serviceRules
+	// openBaoDeployments, when non-empty, holds every Deployment the set
+	// must ship with the lab's OpenBao login: its own ServiceAccount, the
+	// exact Kubernetes auth role, and the shared login shape the audit
+	// checks, raw and rendered alike. A nil list does not check.
+	openBaoDeployments []openBaoDeployment
 }
 
 // serviceRules holds a namespace's Service invariants. A nil *serviceRules in
@@ -65,6 +70,16 @@ type serviceRules struct {
 	// deprecated spec.loadBalancerIP field, so the claim is the annotation
 	// and the annotation is exactly this one address.
 	loadBalancerAddress string
+}
+
+// openBaoDeployment names one Deployment the policy holds to the lab's
+// OpenBao login: the ServiceAccount its pods must run under and the exact
+// Kubernetes auth role they must claim. The rest of the login shape is the
+// lab-wide invariant auditOpenBaoLogin checks.
+type openBaoDeployment struct {
+	name           string
+	serviceAccount string
+	role           string
 }
 
 // labPolicies is the namespace allow-list: the kustomization of every lab
@@ -137,6 +152,13 @@ var labPolicies = map[string]labPolicy{
 			loadBalancerName:    "apigw",
 			loadBalancerAddress: "192.168.10.253",
 		},
+		// Both worker Deployments log into OpenBao with their own
+		// Kubernetes identity: their own ServiceAccount and role, and the
+		// projected, expiring token as the only credential.
+		openBaoDeployments: []openBaoDeployment{
+			{name: "runtime", serviceAccount: "runtime", role: "ar-runtime"},
+			{name: "apigw", serviceAccount: "apigw", role: "ar-apigw"},
+		},
 	},
 }
 
@@ -160,6 +182,18 @@ var digestPinRE = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
 // through it, never through the deprecated spec.loadBalancerIP field.
 const lbIPAMIPsAnnotation = "lbipam.cilium.io/ips"
 
+// The lab-wide OpenBao login shape, shared by every Deployment the
+// agent-runtime-lab policy lists: Kubernetes auth against the homelab OpenBao
+// through the pn55 mount, and the workspace envelope's DEKs under the
+// ar-transit mount. The address and the CA cert come from the deployment's
+// env; the credential is the pod's own projected, expiring ServiceAccount
+// token — never a committed one, which the forbidden settings already refuse.
+const (
+	openBaoAuthMethod      = "kubernetes"
+	openBaoKubernetesMount = "kubernetes-pn55"
+	openBaoTransitMount    = "ar-transit"
+)
+
 // checkManifest audits the rendered manifest stream in renderedPath together
 // with the raw manifests its kustomization lists in manifestDir. The
 // kustomization must name a namespace on the lab allow-list, and every object
@@ -169,10 +203,11 @@ const lbIPAMIPsAnnotation = "lbipam.cilium.io/ips"
 // set's own Secrets and ConfigMaps, no forbidden credential setting, the
 // Service rules the policy configures (no deprecated spec.loadBalancerIP, no
 // NodePort, only the named LoadBalancer, and its exact rendered address
-// claim), no floating :latest tag, and every rendered image pinned to an
-// exact sha256 digest. Violations are returned one per line in a single
-// error; a missing or malformed input is a hard error instead. It returns
-// nil only when every invariant holds.
+// claim), the OpenBao login every listed Deployment must carry, no floating
+// :latest tag, and every rendered image pinned to an exact sha256 digest.
+// Violations are returned one per line in a single error; a missing or
+// malformed input is a hard error instead. It returns nil only when every
+// invariant holds.
 func checkManifest(renderedPath, manifestDir string) error {
 	var g guard
 
@@ -355,15 +390,17 @@ func auditNamespaces(g *guard, objects []map[string]any, source, ns string, poli
 
 // auditPolicyObjects applies the namespace's policy to one source's objects:
 // the approved ServiceAccount names, the Secret and ConfigMap reference
-// allow-lists, the forbidden credential settings, and the Service shapes the
-// policy refuses. A policy that does not configure a check leaves that check
-// off, so the sandboxd set keeps exactly its historical behavior.
+// allow-lists, the forbidden credential settings, the Service shapes the
+// policy refuses, and the OpenBao login the policy's listed Deployments must
+// carry. A policy that does not configure a check leaves that check off, so
+// the sandboxd set keeps exactly its historical behavior.
 func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, policy labPolicy) {
 	for _, object := range objects {
 		auditServiceAccount(g, object, source, ns, policy)
 		auditReferences(g, object, ns, policy)
 		auditForbiddenSettings(g, object, policy)
 		auditService(g, object, source, ns, policy)
+		auditOpenBaoLogin(g, object, source, policy)
 	}
 }
 
@@ -438,6 +475,61 @@ func auditLoadBalancerClaim(g *guard, rendered []map[string]any, ns string, poli
 	}
 	g.fail("the rendered stream ships no Service/%s, but the %s policy requires the lab's public LoadBalancer gateway",
 		policy.services.loadBalancerName, ns)
+}
+
+// auditOpenBaoLogin holds every Deployment the policy lists to the lab's
+// OpenBao login shape: it must run under its own ServiceAccount, carry the
+// Kubernetes auth settings with its own role, name the OpenBao address and
+// CA cert, and mount a projected ServiceAccount token that expires. A listed
+// Deployment missing any piece of the login fails, in the raw files and the
+// rendered stream alike — a guard that only forbade the token could not tell
+// a login that drifted from one that was never wired up at all.
+func auditOpenBaoLogin(g *guard, object map[string]any, source string, policy labPolicy) {
+	if len(policy.openBaoDeployments) == 0 || scalarString(object["kind"]) != "Deployment" {
+		return
+	}
+	name := objectName(object)
+	var login openBaoDeployment
+	listed := false
+	for _, entry := range policy.openBaoDeployments {
+		if entry.name == name {
+			login, listed = entry, true
+			break
+		}
+	}
+	if !listed {
+		return
+	}
+	label := source + ": Deployment/" + name
+	spec := podSpec(object)
+	if spec == nil {
+		g.fail("%s ships no pod spec to hold the OpenBao login in", label)
+		return
+	}
+	if account := scalarString(spec["serviceAccountName"]); account != login.serviceAccount {
+		g.fail("%s runs under serviceAccountName %s, want %s",
+			label, inspectValue(account), strconv.Quote(login.serviceAccount))
+	}
+	env := containerEnv(spec)
+	for _, setting := range [...]struct{ name, value string }{
+		{"OPENBAO_AUTH", openBaoAuthMethod},
+		{"OPENBAO_K8S_MOUNT", openBaoKubernetesMount},
+		{"OPENBAO_K8S_ROLE", login.role},
+		{"OPENBAO_TRANSIT_MOUNT", openBaoTransitMount},
+	} {
+		if env[setting.name] != setting.value {
+			g.fail("%s sets %s=%s, want %s",
+				label, setting.name, inspectValue(env[setting.name]), strconv.Quote(setting.value))
+		}
+	}
+	for _, required := range []string{"OPENBAO_ADDR", "OPENBAO_CACERT"} {
+		if env[required] == "" {
+			g.fail("%s sets no %s; the OpenBao Kubernetes login requires it", label, required)
+		}
+	}
+	if !mountsExpiringSAToken(spec) {
+		g.fail("%s mounts no projected ServiceAccount token with an expirationSeconds; the OpenBao login needs the pod's own expiring credential", label)
+	}
 }
 
 // auditReferences checks every Secret and ConfigMap a pod template references
@@ -743,6 +835,55 @@ func podSpec(object map[string]any) map[string]any {
 	}
 	pod, _ := template["spec"].(map[string]any)
 	return pod
+}
+
+// containerEnv collects a pod spec's main-container env entries as a name →
+// value map. Init and ephemeral containers are excluded: the OpenBao login
+// belongs to the long-running process.
+func containerEnv(spec map[string]any) map[string]string {
+	env := map[string]string{}
+	containers, _ := spec["containers"].([]any)
+	for _, entry := range containers {
+		container, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		items, _ := container["env"].([]any)
+		for _, item := range items {
+			setting, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			env[scalarString(setting["name"])] = scalarString(setting["value"])
+		}
+	}
+	return env
+}
+
+// mountsExpiringSAToken reports whether a pod spec mounts a projected
+// ServiceAccount token whose source sets expirationSeconds: the short-lived
+// credential the OpenBao Kubernetes login reads.
+func mountsExpiringSAToken(spec map[string]any) bool {
+	volumes, _ := spec["volumes"].([]any)
+	for _, item := range volumes {
+		volume, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		projected, _ := volume["projected"].(map[string]any)
+		sources, _ := projected["sources"].([]any)
+		for _, entry := range sources {
+			source, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			token, _ := source["serviceAccountToken"].(map[string]any)
+			if token["expirationSeconds"] != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // objectName returns an object's metadata.name, empty when absent.
