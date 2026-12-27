@@ -329,6 +329,30 @@ resources:
 			rendered: mutateRuntimeLab("kind: Service\nmetadata:\n  name: restate", "kind: ClusterRoleBinding\nmetadata:\n  name: restate"),
 			want:     "rendered: ClusterRoleBinding/restate is not an approved namespaced object",
 		},
+		{
+			name: "secret reference in an ephemeral container outside the allow-list",
+			rendered: mutateRuntimeLab(
+				"      volumes:\n",
+				"      ephemeralContainers:\n        - name: debug\n          env:\n            - name: DEBUG_HEADERS\n              valueFrom:\n                secretKeyRef:\n                  name: nats-jetstream\n                  key: ca.pem\n      volumes:\n"),
+			want: `Deployment/runtime container/debug references Secret "nats-jetstream", which is not on the agent-runtime-lab reference allow-list`,
+		},
+		{
+			name: "image in an ephemeral container without a digest pin",
+			rendered: mutateRuntimeLab(
+				"      volumes:\n",
+				"      ephemeralContainers:\n        - name: debug\n          image: zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0\n      volumes:\n"),
+			want: `Deployment/runtime ephemeralContainers/debug image is not digest-pinned: "zot.home.laenen.ai/agent-runtime/lab-ops:lab-r0"`,
+		},
+		{
+			name:     "image in an ephemeral container with a floating :latest tag in a raw manifest",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"runtime-deployment.yaml": strings.Replace(runtimeLabRaw["runtime-deployment.yaml"],
+					"                  key: NATS_RUNTIME_PASSWORD\n",
+					"                  key: NATS_RUNTIME_PASSWORD\n      ephemeralContainers:\n        - name: debug\n          image: zot.home.laenen.ai/agent-runtime/lab-ops:latest\n", 1),
+			}),
+			want: `runtime-deployment.yaml: Deployment/runtime container/debug image uses the floating :latest tag: "zot.home.laenen.ai/agent-runtime/lab-ops:latest"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -344,6 +368,36 @@ resources:
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("checkManifest = %q, want a violation containing %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// TestSandboxdPolicyRefusesUnapprovedKinds pins the scoping in the other
+// direction: the sandboxd-lab policy must stay exactly as strict as the
+// single-namespace guard on main — no Deployment and no ServiceAccount may
+// ship there, whatever the newer lab's policy allows its own set.
+func TestSandboxdPolicyRefusesUnapprovedKinds(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		kind       string
+		apiVersion string
+	}{
+		{kind: "ServiceAccount", apiVersion: "v1"},
+		{kind: "Deployment", apiVersion: "apps/v1"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			t.Parallel()
+			rendered := goldenRendered + "---\napiVersion: " + tc.apiVersion +
+				"\nkind: " + tc.kind + "\nmetadata:\n  name: intruder\n  namespace: sandboxd-lab\n"
+			renderedPath, manifestDir := manifestTree(t, rendered, goldenRaw)
+			err := checkManifest(renderedPath, manifestDir)
+			if err == nil {
+				t.Fatalf("checkManifest accepted a %s in sandboxd-lab, want a refusal", tc.kind)
+			}
+			want := tc.kind + "/intruder is not an approved namespaced object"
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("checkManifest = %q, want a violation containing %q", err.Error(), want)
 			}
 		})
 	}

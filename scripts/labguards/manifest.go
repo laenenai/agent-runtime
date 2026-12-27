@@ -21,6 +21,12 @@ import (
 type labPolicy struct {
 	// allowNamespaceObject: the lab ships its own Namespace manifest.
 	allowNamespaceObject bool
+	// namespacedKinds are the object kinds this namespace's manifest set may
+	// ship besides the namespace itself; anything else is cluster-scoped or
+	// unknown, and the lab has no business creating it. A nil list allows
+	// nothing but the namespace, and each namespace carries its own list:
+	// what one lab may ship never widens what another may.
+	namespacedKinds []string
 	// serviceAccounts are the only ServiceAccount names the set may ship; a
 	// nil list does not restrict the names.
 	serviceAccounts []string
@@ -43,17 +49,26 @@ var labPolicies = map[string]labPolicy{
 	"sandboxd-lab": {
 		// The existing lab: its product manifest ships the Namespace object,
 		// and its reference inventory (including the Flux-owned
-		// openobserve-otlp Secret) is not constrained here.
+		// openobserve-otlp Secret) is not constrained here. Its allowed kinds
+		// are exactly the historical set the single-namespace guard allowed —
+		// no Deployment and no ServiceAccount — however the newer lab's
+		// policy is configured.
 		allowNamespaceObject: true,
+		namespacedKinds: []string{
+			"ConfigMap", "DaemonSet", "Job", "Service", "StatefulSet",
+		},
 	},
 	"agent-runtime-lab": {
 		// The namespace is created and owned by homelab Flux: no Namespace
-		// object may ship. Exactly the two ServiceAccounts below are created
+		// object may ship. Exactly the ServiceAccounts named below are created
 		// by this set; Secrets and ConfigMaps outside its own inventory — in
 		// particular the other lab's Secrets — are never referenceable, and
 		// no credential shortcut variable may appear anywhere.
 		allowNamespaceObject: false,
-		serviceAccounts:      []string{"runtime", "toolgw"},
+		namespacedKinds: []string{
+			"ConfigMap", "DaemonSet", "Deployment", "Job", "Service", "ServiceAccount", "StatefulSet",
+		},
+		serviceAccounts: []string{"runtime", "toolgw"},
 		referenceableSecrets: map[string]bool{
 			// The homelab-owned S3 Secret of the lab test app.
 			"agent-runtime-lab-s3": true,
@@ -86,17 +101,15 @@ var labPolicies = map[string]labPolicy{
 	},
 }
 
-// namespacedKinds are the object kinds that may appear in the lab manifests
-// besides the namespace itself. Anything else is cluster-scoped or unknown,
-// and the lab has no business creating it.
-var namespacedKinds = map[string]bool{
-	"ConfigMap":      true,
-	"DaemonSet":      true,
-	"Deployment":     true,
-	"Job":            true,
-	"Service":        true,
-	"ServiceAccount": true,
-	"StatefulSet":    true,
+// kindAllowed reports whether the policy's namespace may ship an object of
+// this kind, besides the namespace object itself.
+func (p labPolicy) kindAllowed(kind string) bool {
+	for _, allowed := range p.namespacedKinds {
+		if kind == allowed {
+			return true
+		}
+	}
+	return false
 }
 
 // digestPinRE is the suffix every lab image reference must end with: an exact
@@ -267,10 +280,10 @@ func kindless(object map[string]any) bool {
 // auditNamespaces checks that every object in objects names the lab namespace
 // and nothing else: where the policy allows a shipped Namespace object it must
 // carry the namespace's exact name, and where the homelab owns the namespace no
-// Namespace object may ship at all; every other object must be an approved
-// namespaced kind pinned to the namespace, in the raw files and in the
-// rendered stream alike. source prefixes each violation with where the object
-// was read from.
+// Namespace object may ship at all; every other object must be one of the
+// policy's approved namespaced kinds pinned to the namespace, in the raw files
+// and in the rendered stream alike. source prefixes each violation with where
+// the object was read from.
 func auditNamespaces(g *guard, objects []map[string]any, source, ns string, policy labPolicy) {
 	for _, object := range objects {
 		kind := scalarString(object["kind"])
@@ -283,7 +296,7 @@ func auditNamespaces(g *guard, objects []map[string]any, source, ns string, poli
 			if objectName(object) != ns {
 				g.fail("%s must name %s", label, ns)
 			}
-		case !namespacedKinds[kind]:
+		case !policy.kindAllowed(kind):
 			g.fail("%s is not an approved namespaced object", label)
 		default:
 			if namespace := namespaceOf(object); namespace != ns {
@@ -325,7 +338,9 @@ func auditServiceAccount(g *guard, object map[string]any, source, ns string, pol
 // auditReferences checks every Secret and ConfigMap a pod template references
 // — env values, envFrom blocks, volumes and their projected sources — against
 // the policy's allow-lists, so a manifest can never reach an object outside
-// its own inventory (in particular another namespace's Secrets).
+// its own inventory (in particular another namespace's Secrets). Ephemeral
+// containers are audited exactly like the built-in ones: a debug sidecar can
+// mount a foreign Secret as easily as an init container can.
 func auditReferences(g *guard, object map[string]any, ns string, policy labPolicy) {
 	if policy.referenceableSecrets == nil && policy.referenceableConfigMaps == nil {
 		return
@@ -335,7 +350,7 @@ func auditReferences(g *guard, object map[string]any, ns string, policy labPolic
 		return
 	}
 	base := scalarString(object["kind"]) + "/" + objectName(object)
-	for _, group := range [...]string{"initContainers", "containers"} {
+	for _, group := range [...]string{"initContainers", "containers", "ephemeralContainers"} {
 		containers, _ := spec[group].([]any)
 		for _, entry := range containers {
 			container, ok := entry.(map[string]any)
@@ -486,16 +501,17 @@ func walkStrings(value any, fn func(string)) {
 	}
 }
 
-// auditLatestTags refuses a floating :latest image in a raw manifest. The
-// rendered stream has the stronger digest-pin rule; this keeps the committed
-// files from ever carrying a tag that could silently float before a build.
+// auditLatestTags refuses a floating :latest image in a raw manifest,
+// ephemeral containers included. The rendered stream has the stronger
+// digest-pin rule; this keeps the committed files from ever carrying a tag
+// that could silently float before a build.
 func auditLatestTags(g *guard, objects []map[string]any, source string) {
 	for _, object := range objects {
 		spec := podSpec(object)
 		if spec == nil {
 			continue
 		}
-		for _, group := range [...]string{"initContainers", "containers"} {
+		for _, group := range [...]string{"initContainers", "containers", "ephemeralContainers"} {
 			containers, _ := spec[group].([]any)
 			for _, entry := range containers {
 				container, ok := entry.(map[string]any)
@@ -554,16 +570,16 @@ func auditInitContainers(g *guard, objects []map[string]any) {
 	}
 }
 
-// auditImages requires every image in every rendered pod template, init
-// containers included, to be pinned to an exact sha256 digest, so no lab
-// object can ever run floating tag text.
+// auditImages requires every image in every rendered pod template, init and
+// ephemeral containers included, to be pinned to an exact sha256 digest, so
+// no lab object can ever run floating tag text.
 func auditImages(g *guard, objects []map[string]any) {
 	for _, object := range objects {
 		spec := podSpec(object)
 		if spec == nil {
 			continue
 		}
-		for _, group := range [...]string{"initContainers", "containers"} {
+		for _, group := range [...]string{"initContainers", "containers", "ephemeralContainers"} {
 			containers, _ := spec[group].([]any)
 			for _, entry := range containers {
 				container, ok := entry.(map[string]any)
