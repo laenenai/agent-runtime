@@ -44,6 +44,27 @@ type labPolicy struct {
 	// forbiddenSettings are strings no scalar in the manifests may contain; a
 	// nil list does not check. Violations never echo the offending value.
 	forbiddenSettings []string
+	// services, when non-nil, guards the Service objects this set may
+	// ship: no Service may claim a fixed address through the deprecated
+	// spec.loadBalancerIP or be of type NodePort, the only LoadBalancer
+	// Service is the named one, and the rendered form of that Service must
+	// carry exactly the required address claim.
+	services *serviceRules
+}
+
+// serviceRules holds a namespace's Service invariants. A nil *serviceRules in
+// the policy leaves every Service check off, so the sandboxd set keeps
+// exactly its historical audit.
+type serviceRules struct {
+	// loadBalancerName is the only Service name the set may ship with
+	// spec.type LoadBalancer; every other Service stays cluster-internal.
+	loadBalancerName string
+	// loadBalancerAddress is the exact lbipam.cilium.io/ips value the
+	// rendered loadBalancerName Service must carry: the PN55 assigns the
+	// address through Cilium LB-IPAM's annotation, never through the
+	// deprecated spec.loadBalancerIP field, so the claim is the annotation
+	// and the annotation is exactly this one address.
+	loadBalancerAddress string
 }
 
 // labPolicies is the namespace allow-list: the kustomization of every lab
@@ -107,6 +128,15 @@ var labPolicies = map[string]labPolicy{
 		// created, patched or mounted by this set.
 		envOnlySecrets:    map[string]bool{"openobserve-otlp": true},
 		forbiddenSettings: []string{"OPENBAO_TOKEN", "DEV_AUTH"},
+		// The lab's Service rules: apigw — the public Connect gateway — is
+		// the only LoadBalancer, and its rendered form must claim exactly
+		// the PN55's Cilium LB-IPAM address. NodePort Services and the
+		// deprecated spec.loadBalancerIP are refused outright, in the raw
+		// files and the rendered stream alike.
+		services: &serviceRules{
+			loadBalancerName:    "apigw",
+			loadBalancerAddress: "192.168.10.253",
+		},
 	},
 }
 
@@ -125,17 +155,24 @@ func (p labPolicy) kindAllowed(kind string) bool {
 // sha256 digest, 64 lowercase hex digits.
 var digestPinRE = regexp.MustCompile(`@sha256:[0-9a-f]{64}$`)
 
+// lbIPAMIPsAnnotation is the annotation Cilium's LB-IPAM assigns a Service
+// its LoadBalancer address with: the PN55's labs claim their addresses
+// through it, never through the deprecated spec.loadBalancerIP field.
+const lbIPAMIPsAnnotation = "lbipam.cilium.io/ips"
+
 // checkManifest audits the rendered manifest stream in renderedPath together
 // with the raw manifests its kustomization lists in manifestDir. The
 // kustomization must name a namespace on the lab allow-list, and every object
 // — raw and rendered — is held to that namespace's policy: the approved
 // namespaced kinds, no shipped Namespace object where the homelab owns the
 // namespace, only the approved ServiceAccount names, references only to the
-// set's own Secrets and ConfigMaps, no forbidden credential setting, no
-// floating :latest tag, and every rendered image pinned to an exact sha256
-// digest. Violations are returned one per line in a single error; a missing
-// or malformed input is a hard error instead. It returns nil only when every
-// invariant holds.
+// set's own Secrets and ConfigMaps, no forbidden credential setting, the
+// Service rules the policy configures (no deprecated spec.loadBalancerIP, no
+// NodePort, only the named LoadBalancer, and its exact rendered address
+// claim), no floating :latest tag, and every rendered image pinned to an
+// exact sha256 digest. Violations are returned one per line in a single
+// error; a missing or malformed input is a hard error instead. It returns
+// nil only when every invariant holds.
 func checkManifest(renderedPath, manifestDir string) error {
 	var g guard
 
@@ -181,6 +218,7 @@ func checkManifest(renderedPath, manifestDir string) error {
 	}
 
 	auditPolicyObjects(&g, rendered, "rendered", ns, policy)
+	auditLoadBalancerClaim(&g, rendered, ns, policy)
 	auditInitContainers(&g, rendered)
 	auditImages(&g, rendered)
 	return g.err()
@@ -317,14 +355,15 @@ func auditNamespaces(g *guard, objects []map[string]any, source, ns string, poli
 
 // auditPolicyObjects applies the namespace's policy to one source's objects:
 // the approved ServiceAccount names, the Secret and ConfigMap reference
-// allow-lists, and the forbidden credential settings. A policy that does not
-// configure a check leaves that check off, so the sandboxd set keeps exactly
-// its historical behavior.
+// allow-lists, the forbidden credential settings, and the Service shapes the
+// policy refuses. A policy that does not configure a check leaves that check
+// off, so the sandboxd set keeps exactly its historical behavior.
 func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, policy labPolicy) {
 	for _, object := range objects {
 		auditServiceAccount(g, object, source, ns, policy)
 		auditReferences(g, object, ns, policy)
 		auditForbiddenSettings(g, object, policy)
+		auditService(g, object, source, ns, policy)
 	}
 }
 
@@ -342,6 +381,63 @@ func auditServiceAccount(g *guard, object map[string]any, source, ns string, pol
 	}
 	g.fail("%s: ServiceAccount/%s is not one of the %s service accounts %s",
 		source, name, ns, strings.Join(policy.serviceAccounts, ", "))
+}
+
+// auditService refuses the Service shapes the policy never allows, in the
+// raw files and the rendered stream alike: a Service that claims a fixed
+// address through the deprecated spec.loadBalancerIP field, a NodePort
+// Service, and a LoadBalancer Service outside the policy's named one.
+func auditService(g *guard, object map[string]any, source, ns string, policy labPolicy) {
+	if policy.services == nil || scalarString(object["kind"]) != "Service" {
+		return
+	}
+	name := objectName(object)
+	label := source + ": Service/" + name
+	spec, _ := object["spec"].(map[string]any)
+	if loadBalancerIP := spec["loadBalancerIP"]; loadBalancerIP != nil {
+		g.fail("%s sets the deprecated spec.loadBalancerIP; the %s policy allows a LoadBalancer address only through the %s annotation",
+			label, ns, lbIPAMIPsAnnotation)
+	}
+	switch serviceType := scalarString(spec["type"]); serviceType {
+	case "NodePort":
+		g.fail("%s is of type NodePort, which the %s policy refuses", label, ns)
+	case "LoadBalancer":
+		if name != policy.services.loadBalancerName {
+			g.fail("%s is a LoadBalancer Service, but only Service/%s may be one in %s",
+				label, policy.services.loadBalancerName, ns)
+		}
+	}
+}
+
+// auditLoadBalancerClaim holds the rendered stream to the positive half of
+// the Service rules: the policy's LoadBalancer Service must actually ship,
+// as a LoadBalancer, and it must claim exactly the policy's address through
+// the Cilium LB-IPAM annotation. The raw files never carry the claim — the
+// kustomize patch that adds it is not a raw resource — so only the rendered
+// stream can be held to it.
+func auditLoadBalancerClaim(g *guard, rendered []map[string]any, ns string, policy labPolicy) {
+	if policy.services == nil {
+		return
+	}
+	for _, object := range rendered {
+		if scalarString(object["kind"]) != "Service" || objectName(object) != policy.services.loadBalancerName {
+			continue
+		}
+		label := "rendered: Service/" + policy.services.loadBalancerName
+		spec, _ := object["spec"].(map[string]any)
+		if scalarString(spec["type"]) != "LoadBalancer" {
+			g.fail("%s is not a LoadBalancer Service, but the %s policy requires the public gateway to stay one", label, ns)
+			return
+		}
+		if claim := scalarString(metadataAnnotations(object)[lbIPAMIPsAnnotation]); claim != policy.services.loadBalancerAddress {
+			g.fail("%s does not claim the address %s through the %s annotation",
+				label, strconv.Quote(policy.services.loadBalancerAddress), lbIPAMIPsAnnotation)
+			return
+		}
+		return
+	}
+	g.fail("the rendered stream ships no Service/%s, but the %s policy requires the lab's public LoadBalancer gateway",
+		policy.services.loadBalancerName, ns)
 }
 
 // auditReferences checks every Secret and ConfigMap a pod template references
@@ -665,6 +761,17 @@ func namespaceOf(object map[string]any) any {
 		return nil
 	}
 	return metadata["namespace"]
+}
+
+// metadataAnnotations returns an object's metadata.annotations mapping, nil
+// when the object carries none.
+func metadataAnnotations(object map[string]any) map[string]any {
+	metadata, _ := object["metadata"].(map[string]any)
+	if metadata == nil {
+		return nil
+	}
+	annotations, _ := metadata["annotations"].(map[string]any)
+	return annotations
 }
 
 // truthy reports whether a YAML value counts as true in the guard's

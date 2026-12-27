@@ -6,10 +6,11 @@ import (
 )
 
 // runtimeLabRendered mirrors the shape kustomize produces for the runtime lab
-// manifests after a build: every image digest-pinned, the two ServiceAccounts,
-// the Restate StatefulSet, the runtime Deployment with its key-staging init
-// container, one config Job and the LoadBalancer Service. It exercises every
-// audit the agent-runtime-lab policy adds.
+// manifests after a build: every image digest-pinned, the three
+// ServiceAccounts, the Restate StatefulSet, the runtime Deployment with its
+// key-staging init container, one config Job, and the apigw LoadBalancer
+// Service with the Cilium LB-IPAM address claim the kustomize patch adds. It
+// exercises every audit the agent-runtime-lab policy adds.
 const runtimeLabRendered = `apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -35,6 +36,16 @@ metadata:
   namespace: agent-runtime-lab
 spec:
   clusterIP: None
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+  annotations:
+    lbipam.cilium.io/ips: "192.168.10.253"
+spec:
+  type: LoadBalancer
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -126,6 +137,7 @@ namespace: agent-runtime-lab
 resources:
   - serviceaccounts.yaml
   - runtime-deployment.yaml
+  - apigw-deployment.yaml
   - apply-issuers-job.yaml
 `,
 	"serviceaccounts.yaml": `apiVersion: v1
@@ -164,6 +176,17 @@ spec:
                 secretKeyRef:
                   name: nats-accounts
                   key: NATS_RUNTIME_PASSWORD
+`,
+	// The raw apigw file ships only the Service's raw half: the address
+	// claim arrives at render time through the kustomize patch, which is
+	// not a raw resource the audit reads.
+	"apigw-deployment.yaml": `apiVersion: v1
+kind: Service
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+spec:
+  type: LoadBalancer
 `,
 	"apply-issuers-job.yaml": `apiVersion: batch/v1
 kind: Job
@@ -373,6 +396,78 @@ resources:
 			}),
 			want: `runtime-deployment.yaml: Deployment/runtime container/debug image uses the floating :latest tag: "zot.home.laenen.ai/agent-runtime/lab-ops:latest"`,
 		},
+		{
+			name: "rendered Service sets the deprecated spec.loadBalancerIP",
+			rendered: mutateRuntimeLab("spec:\n  type: LoadBalancer\n",
+				"spec:\n  type: LoadBalancer\n  loadBalancerIP: 192.168.10.253\n"),
+			want: `rendered: Service/apigw sets the deprecated spec.loadBalancerIP; the agent-runtime-lab policy allows a LoadBalancer address only through the lbipam.cilium.io/ips annotation`,
+		},
+		{
+			name:     "raw Service sets the deprecated spec.loadBalancerIP",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"spec:\n  type: LoadBalancer\n", "spec:\n  type: LoadBalancer\n  loadBalancerIP: 192.168.10.253\n", 1),
+			}),
+			want: `apigw-deployment.yaml: Service/apigw sets the deprecated spec.loadBalancerIP; the agent-runtime-lab policy allows a LoadBalancer address only through the lbipam.cilium.io/ips annotation`,
+		},
+		{
+			name:     "rendered Service of type NodePort",
+			rendered: mutateRuntimeLab("spec:\n  clusterIP: None\n", "spec:\n  clusterIP: None\n  type: NodePort\n"),
+			want:     `rendered: Service/restate is of type NodePort, which the agent-runtime-lab policy refuses`,
+		},
+		{
+			name:     "raw Service of type NodePort",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"spec:\n  type: LoadBalancer\n", "spec:\n  type: NodePort\n", 1),
+			}),
+			want: `apigw-deployment.yaml: Service/apigw is of type NodePort, which the agent-runtime-lab policy refuses`,
+		},
+		{
+			name:     "rendered second LoadBalancer Service",
+			rendered: mutateRuntimeLab("spec:\n  clusterIP: None\n", "spec:\n  clusterIP: None\n  type: LoadBalancer\n"),
+			want:     `rendered: Service/restate is a LoadBalancer Service, but only Service/apigw may be one in agent-runtime-lab`,
+		},
+		{
+			name:     "raw second LoadBalancer Service",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": runtimeLabRaw["apigw-deployment.yaml"] + `---
+apiVersion: v1
+kind: Service
+metadata:
+  name: extra
+  namespace: agent-runtime-lab
+spec:
+  type: LoadBalancer
+`,
+			}),
+			want: `apigw-deployment.yaml: Service/extra is a LoadBalancer Service, but only Service/apigw may be one in agent-runtime-lab`,
+		},
+		{
+			name:     "rendered apigw without the address claim",
+			rendered: mutateRuntimeLab("  annotations:\n    lbipam.cilium.io/ips: \"192.168.10.253\"\n", ""),
+			want:     `rendered: Service/apigw does not claim the address "192.168.10.253" through the lbipam.cilium.io/ips annotation`,
+		},
+		{
+			name:     "rendered apigw claiming a different address",
+			rendered: mutateRuntimeLab("lbipam.cilium.io/ips: \"192.168.10.253\"", "lbipam.cilium.io/ips: \"192.168.10.252\""),
+			want:     `rendered: Service/apigw does not claim the address "192.168.10.253" through the lbipam.cilium.io/ips annotation`,
+		},
+		{
+			name: "rendered stream without the apigw Service",
+			rendered: mutateRuntimeLab(
+				"---\napiVersion: v1\nkind: Service\nmetadata:\n  name: apigw\n  namespace: agent-runtime-lab\n  annotations:\n    lbipam.cilium.io/ips: \"192.168.10.253\"\nspec:\n  type: LoadBalancer\n",
+				""),
+			want: `the rendered stream ships no Service/apigw, but the agent-runtime-lab policy requires the lab's public LoadBalancer gateway`,
+		},
+		{
+			name:     "rendered apigw not a LoadBalancer",
+			rendered: mutateRuntimeLab("spec:\n  type: LoadBalancer\n", "spec:\n  type: ClusterIP\n"),
+			want:     `rendered: Service/apigw is not a LoadBalancer Service, but the agent-runtime-lab policy requires the public gateway to stay one`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -463,5 +558,19 @@ spec:
 	renderedPath, manifestDir := manifestTree(t, rendered, goldenRaw)
 	if err := checkManifest(renderedPath, manifestDir); err != nil {
 		t.Fatalf("checkManifest with the sandboxd openobserve-otlp reference = %v, want nil", err)
+	}
+}
+
+// TestSandboxdPolicyHasNoServiceRules pins the scoping of the Service guards:
+// the sandboxd-lab policy configures none, so its historical Service shapes —
+// whatever type and address field they carry — keep passing; only a policy
+// that names its LoadBalancer binds its set to the Service rules.
+func TestSandboxdPolicyHasNoServiceRules(t *testing.T) {
+	t.Parallel()
+	rendered := mutate("spec:\n  clusterIP: None\n",
+		"spec:\n  clusterIP: None\n  type: NodePort\n  loadBalancerIP: 192.168.10.99\n")
+	renderedPath, manifestDir := manifestTree(t, rendered, goldenRaw)
+	if err := checkManifest(renderedPath, manifestDir); err != nil {
+		t.Fatalf("checkManifest on a NodePort sandboxd Service = %v, want nil: the sandboxd policy configures no Service rules", err)
 	}
 }
