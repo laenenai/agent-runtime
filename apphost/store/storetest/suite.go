@@ -205,6 +205,26 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 		assertTransition(t, f, false, "org/rejected", "approve")
 		create(t, f, issuerA, tenantA, "org/pending-retire", hash1, start)
 		assertTransition(t, f, false, "org/pending-retire", "retire")
+		publishApproved(t, f, issuerA, tenantA, "org/still-approved", hash1, start)
+		// Every transition other than pending->approved, pending->rejected and
+		// approved->retired is ErrConflict and leaves the state unchanged.
+		for _, tc := range []struct {
+			name    domain.QualifiedName
+			state   domain.VersionState
+			actions []string
+		}{
+			{"org/still-approved", domain.VersionApproved, []string{"approve", "reject"}},
+			{"org/approved", domain.VersionRetired, []string{"approve", "reject", "retire"}},
+			{"org/rejected", domain.VersionRejected, []string{"approve", "reject", "retire"}},
+		} {
+			for _, action := range tc.actions {
+				assertTransition(t, f, false, tc.name, action)
+				got, err := f.s.GetVersion(f.ctx, issuerA, tenantA, tc.name, hash1)
+				if err != nil || got.State != tc.state {
+					t.Errorf("%s after illegal %s: state = %q, err = %v, want %q", tc.name, action, got.State, err, tc.state)
+				}
+			}
+		}
 	})
 	t.Run("PolicyNilUntilApproved", func(t *testing.T) {
 		f := newFixture(t, newStore)
@@ -389,11 +409,27 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 				t.Errorf("tenant mismatch error = %v", err)
 			}
 		}
-		if _, err := f.s.Approve(f.ctx, issuerA, "", "org/x", hash1, basePolicy, "admin", start); err == nil || errors.Is(err, store.ErrNotFound) {
-			t.Errorf("approval tenant mismatch error = %v", err)
+		// Both mismatch directions on every write. The addressed record does not
+		// exist, so an adapter that skips validation answers ErrNotFound and fails.
+		for _, m := range []struct {
+			tenant domain.Tenant
+			name   domain.QualifiedName
+		}{{"", "org/x"}, {tenantA, "platform/x"}} {
+			if _, err := f.s.Approve(f.ctx, issuerA, m.tenant, m.name, hash1, basePolicy, "admin", start); err == nil || errors.Is(err, store.ErrNotFound) {
+				t.Errorf("Approve(%q, %q) tenant mismatch error = %v", m.tenant, m.name, err)
+			}
+			if _, err := f.s.Reject(f.ctx, issuerA, m.tenant, m.name, hash1, "admin", start); err == nil || errors.Is(err, store.ErrNotFound) {
+				t.Errorf("Reject(%q, %q) tenant mismatch error = %v", m.tenant, m.name, err)
+			}
+			if _, err := f.s.Retire(f.ctx, issuerA, m.tenant, m.name, hash1, "admin", start); err == nil || errors.Is(err, store.ErrNotFound) {
+				t.Errorf("Retire(%q, %q) tenant mismatch error = %v", m.tenant, m.name, err)
+			}
+			if _, err := f.s.ApplyStop(f.ctx, issuerA, m.tenant, store.StopRequest{Target: domain.StopTarget{Name: m.name}, Action: domain.ActionStop, Reason: "reason", Decided: start}); err == nil || errors.Is(err, store.ErrNotFound) {
+				t.Errorf("ApplyStop(%q, %q) tenant mismatch error = %v", m.tenant, m.name, err)
+			}
 		}
-		if _, err := f.s.ApplyStop(f.ctx, issuerA, tenantA, store.StopRequest{Target: domain.StopTarget{Name: "platform/x"}, Action: domain.ActionStop, Decided: start}); err == nil || errors.Is(err, store.ErrNotFound) {
-			t.Errorf("stop tenant mismatch error = %v", err)
+		if stops, err := f.s.StopsFor(f.ctx, issuerA, tenantA, "platform/x"); err != nil || len(stops) != 0 {
+			t.Errorf("refused stop was stored: %d, %v", len(stops), err)
 		}
 	})
 	t.Run("EmptyCallerTenantRefused", func(t *testing.T) {
@@ -403,6 +439,25 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 		}
 		if _, err := f.s.Search(f.ctx, store.SearchQuery{Issuer: issuerA, Caller: domain.Caller{}, RunState: baseState, Query: "body"}); err == nil {
 			t.Error("Search accepted an empty tenant")
+		}
+	})
+	t.Run("StoppedLatestDoesNotFallBack", func(t *testing.T) {
+		// Ruling (runtime lead, 2026-12-27): a stop on the latest approved
+		// version removes the name; an older approved version is never served.
+		f := newFixture(t, newStore)
+		publishApproved(t, f, issuerA, tenantA, "org/x", hash1, start)
+		publishApproved(t, f, issuerA, tenantA, "org/x", hash2, start.Add(time.Minute))
+		target := domain.StopTarget{Name: "org/x", Hash: hash2}
+		stop(t, f, issuerA, tenantA, target, domain.ActionStop, start.Add(2*time.Minute))
+		if got := usable(t, f, issuerA, tenantA, start.Add(time.Hour)); len(got) != 0 {
+			t.Errorf("Usable after stopping the latest = %d versions (first %q %q), want none", len(got), got[0].Name, got[0].Hash)
+		}
+		if got := search(t, f, issuerA, tenantA, "body"); len(got) != 0 {
+			t.Errorf("Search after stopping the latest = %d results, want none", len(got))
+		}
+		stop(t, f, issuerA, tenantA, target, domain.ActionResume, start.Add(3*time.Minute))
+		if got := usable(t, f, issuerA, tenantA, start.Add(time.Hour)); len(got) != 1 || got[0].Hash != hash2 {
+			t.Errorf("Usable after resume = %+v, want only hash2", got)
 		}
 	})
 	t.Run("UsableLatestApprovedPerName", func(t *testing.T) {
@@ -556,6 +611,8 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 		}
 		wantActions := []string{"publish", "approve", "retire", "publish", "reject", "stop", "resume", "key_enroll", "key_revoke"}
 		wantTenants := []domain.Tenant{tenantA, tenantA, tenantA, tenantA, tenantA, tenantA, tenantA, "", ""}
+		wantNames := []domain.QualifiedName{"org/x", "org/x", "org/x", "org/y", "org/y", "org/x", "org/x", "", ""}
+		wantHashes := []domain.SkillHash{hash1, hash1, hash1, hash2, hash2, hash1, hash1, "", ""}
 		if len(audit) != len(wantActions) {
 			t.Fatalf("audit count = %d, want %d", len(audit), len(wantActions))
 		}
@@ -566,6 +623,12 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 			}
 			if entry.Tenant != wantTenants[i] {
 				t.Errorf("audit[%d].Tenant = %q, want %q", i, entry.Tenant, wantTenants[i])
+			}
+			if entry.SkillName != wantNames[i] || entry.SkillHash != wantHashes[i] {
+				t.Errorf("audit[%d] skill = %q %q, want %q %q", i, entry.SkillName, entry.SkillHash, wantNames[i], wantHashes[i])
+			}
+			if !strings.HasPrefix(action, "key_") && entry.KeyID != "" {
+				t.Errorf("audit[%d].KeyID = %q on a non-key row", i, entry.KeyID)
 			}
 			if strings.HasPrefix(action, "key_") {
 				if entry.KeyID != id {
