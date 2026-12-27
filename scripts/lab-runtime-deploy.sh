@@ -293,6 +293,24 @@ else
   say "reusing the existing tool signing key"
 fi
 
+# ---------------------------------------------------------------- input age identity
+# One age identity opens the inputs the app encrypted to the runtime's
+# recipient: the runtime publishes that recipient at
+# /.well-known/age-recipient and apigw stages and opens the files, so both
+# processes must read the same identity — two per-process ephemerals would
+# leave every encrypted input unopenable at the gateway, and neither would
+# survive a restart. The identity is generated once and preserved across
+# redeploys, like the other groups. age-keygen is not a declared mise tool,
+# so it comes from the repo's own go helper, which writes it straight into
+# a 0600 file in the trap-cleaned work dir: never printed, never argv.
+if require_group input-age-identity; then
+  say "generating the input age identity"
+  lab_run 60s mise exec -- go run ./scripts/lab-age-keygen "$secret_work/input-age-identity.key"
+  create_secret input-age-identity "f:input-age-identity.key=$secret_work/input-age-identity.key"
+else
+  say "reusing the existing input age identity"
+fi
+
 # ---------------------------------------------------------------- render + guard
 say "rendering the manifests"
 lab_run 30s "${kube[@]}" kustomize deploy/k8s/agent-runtime-lab > "$rendered"
