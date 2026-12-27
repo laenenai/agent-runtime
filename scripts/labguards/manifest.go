@@ -55,6 +55,13 @@ type labPolicy struct {
 	// exact Kubernetes auth role, and the shared login shape the audit
 	// checks, raw and rendered alike. A nil list does not check.
 	openBaoDeployments []openBaoDeployment
+	// inputIdentity, when non-nil, holds the lab's one shared input age
+	// identity: the Deployments it names must read that identity — the
+	// runtime publishes the recipient and the gateway opens the files the
+	// app encrypted to it, so a worker that quietly fell back to its own
+	// ephemeral identity would leave every encrypted input unopenable at
+	// the other. A nil value does not check.
+	inputIdentity *inputIdentityRules
 	// requiredDeployments, when non-empty, is the namespace's exact
 	// Deployment inventory: no Deployment outside it may ship, raw or
 	// rendered, and the rendered stream must carry every name in it, none
@@ -88,6 +95,24 @@ type openBaoDeployment struct {
 	name           string
 	serviceAccount string
 	role           string
+}
+
+// inputIdentityRules holds the positive input-identity audit: the
+// Deployments that must share one age identity, the only Secret it may be
+// staged from, and the env variable plus the exact file path each of their
+// main containers must set. The identity — not per-process ephemerals — is
+// what opens the lab's encrypted inputs, so every listed Deployment reads
+// the same Secret at the same staged path.
+type inputIdentityRules struct {
+	// deployments are the Deployments that must read the shared identity.
+	deployments []string
+	// secretName is the only Secret the identity may be staged from.
+	secretName string
+	// envName is the env variable that names the identity file.
+	envName string
+	// path is the exact file every listed Deployment's env variable must
+	// name, so the runtime and the gateway read one identity, never two.
+	path string
 }
 
 // labPolicies is the namespace allow-list: the kustomization of every lab
@@ -127,6 +152,7 @@ var labPolicies = map[string]labPolicy{
 			"caller-keys-bridge":      true,
 			"caller-keys-runtime":     true,
 			"caller-registry":         true,
+			"input-age-identity":      true,
 			"lab-app-client":          true,
 			"lab-operator-client":     true,
 			"lab-pins":                true,
@@ -171,6 +197,17 @@ var labPolicies = map[string]labPolicy{
 		openBaoDeployments: []openBaoDeployment{
 			{name: "runtime", serviceAccount: "runtime", role: "ar-runtime"},
 			{name: "apigw", serviceAccount: "apigw", role: "ar-apigw"},
+		},
+		// The lab's one shared input age identity: the runtime publishes
+		// the recipient at /.well-known/age-recipient and the gateway
+		// opens the inputs the app encrypted to it, so both workers must
+		// read the same Secret at the same staged path — two identities
+		// would leave every encrypted input unopenable at one of them.
+		inputIdentity: &inputIdentityRules{
+			deployments: []string{"runtime", "apigw"},
+			secretName:  "input-age-identity",
+			envName:     "INPUT_AGE_IDENTITY_FILE",
+			path:        "/etc/agent-runtime/keys/input-age-identity.key",
 		},
 	},
 }
@@ -218,8 +255,9 @@ const (
 // NodePort, only the named LoadBalancer, and its exact rendered address
 // claim), the exact Deployment inventory the policy requires (no Deployment
 // outside it, raw or rendered; every required name present in the rendered
-// stream), the OpenBao login every listed Deployment must carry, no floating
-// :latest tag, and every rendered image pinned to an exact sha256 digest.
+// stream), the OpenBao login every listed Deployment must carry, the shared
+// input age identity every listed Deployment must read, no floating :latest
+// tag, and every rendered image pinned to an exact sha256 digest.
 // Violations are returned one per line in a single error; a missing or
 // malformed input is a hard error instead. It returns nil only when every
 // invariant holds.
@@ -410,10 +448,10 @@ func auditNamespaces(g *guard, objects []map[string]any, source, ns string, poli
 // auditPolicyObjects applies the namespace's policy to one source's objects:
 // the approved ServiceAccount names, the Secret and ConfigMap reference
 // allow-lists, the forbidden credential settings, the Service shapes the
-// policy refuses, the Deployment inventory it requires, and the OpenBao
-// login the policy's listed Deployments must carry. A policy that does not
-// configure a check leaves that check off, so the sandboxd set keeps exactly
-// its historical behavior.
+// policy refuses, the Deployment inventory it requires, the OpenBao login
+// and the shared input age identity the policy's listed Deployments must
+// carry. A policy that does not configure a check leaves that check off, so
+// the sandboxd set keeps exactly its historical behavior.
 func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, policy labPolicy) {
 	for _, object := range objects {
 		auditServiceAccount(g, object, source, ns, policy)
@@ -422,6 +460,7 @@ func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, p
 		auditService(g, object, source, ns, policy)
 		auditDeploymentName(g, object, source, ns, policy)
 		auditOpenBaoLogin(g, object, source, ns, policy)
+		auditInputIdentity(g, object, source, ns, policy)
 	}
 }
 
@@ -621,6 +660,87 @@ func auditOpenBaoLogin(g *guard, object map[string]any, source, ns string, polic
 	if !mountsExpiringSAToken(spec) {
 		g.fail("%s mounts no projected ServiceAccount token with an expirationSeconds; the OpenBao login needs the pod's own expiring credential", label)
 	}
+}
+
+// auditInputIdentity holds every Deployment the policy lists to the lab's
+// one shared input age identity: the container named after the Deployment —
+// the one the OpenBao login audit also reads — must set the identity's env
+// variable to the exact shared path, and the pod must mount the identity
+// Secret as a volume, the plain form the stage init containers copy into the
+// tmpfs the process reads. The runtime publishes the recipient at
+// /.well-known/age-recipient and the gateway opens the inputs the app
+// encrypted to it, so a worker that quietly fell back to its own ephemeral
+// identity would break every input the other still opens: the audit is
+// positive, and it binds the raw files and the rendered stream alike. The
+// found value is never echoed — a violation names only what was required.
+func auditInputIdentity(g *guard, object map[string]any, source, ns string, policy labPolicy) {
+	if policy.inputIdentity == nil || scalarString(object["kind"]) != "Deployment" {
+		return
+	}
+	name := objectName(object)
+	listed := false
+	for _, deployment := range policy.inputIdentity.deployments {
+		if deployment == name {
+			listed = true
+			break
+		}
+	}
+	if !listed {
+		return
+	}
+	label := source + ": Deployment/" + name
+	spec := podSpec(object)
+	if spec == nil {
+		g.fail("%s ships no pod spec to hold the input age identity in", label)
+		return
+	}
+	// The env variable belongs to the long-running process alone, in the
+	// one container named after the Deployment: the same single-container
+	// rule the OpenBao login audit applies, so a sidecar's or an init
+	// container's settings can never stand in for the worker's own.
+	var main map[string]any
+	containers, _ := spec["containers"].([]any)
+	for _, entry := range containers {
+		container, ok := entry.(map[string]any)
+		if ok && scalarString(container["name"]) == name {
+			main = container
+			break
+		}
+	}
+	if main != nil {
+		containerLabel := label + " container/" + name
+		env := containerEnv(main)
+		switch {
+		case env[policy.inputIdentity.envName] == "":
+			g.fail("%s sets no %s; the %s policy requires the shared input age identity",
+				containerLabel, policy.inputIdentity.envName, ns)
+		case env[policy.inputIdentity.envName] != policy.inputIdentity.path:
+			g.fail("%s sets %s, want %s",
+				containerLabel, policy.inputIdentity.envName, strconv.Quote(policy.inputIdentity.path))
+		}
+	}
+	if !mountsSecretVolume(spec, policy.inputIdentity.secretName) {
+		g.fail("%s mounts no %s Secret volume; the shared input age identity must be staged from exactly that Secret",
+			label, policy.inputIdentity.secretName)
+	}
+}
+
+// mountsSecretVolume reports whether a pod spec mounts the named Secret as a
+// plain secret volume: the form the stage init containers copy the identity
+// from into the tmpfs the process reads.
+func mountsSecretVolume(spec map[string]any, name string) bool {
+	volumes, _ := spec["volumes"].([]any)
+	for _, item := range volumes {
+		volume, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		secret, _ := volume["secret"].(map[string]any)
+		if scalarString(secret["secretName"]) == name {
+			return true
+		}
+	}
+	return false
 }
 
 // auditReferences checks every Secret and ConfigMap a pod template references

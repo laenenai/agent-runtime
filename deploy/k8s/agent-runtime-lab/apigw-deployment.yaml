@@ -66,6 +66,7 @@ spec:
                 /operators-src/operators.yaml > /lab-config/operators.yaml
               install -m 0600 /secrets/caller/caller-apigw.pem /etc/agent-runtime/keys/caller-apigw.pem
               install -m 0600 /secrets/tool/tool-signing.pem /etc/agent-runtime/keys/tool-signing.pem
+              install -m 0600 /secrets/age/input-age-identity.key /etc/agent-runtime/keys/input-age-identity.key
           env:
             - name: OPERATOR_CLIENT_CERT_SHA256
               valueFrom:
@@ -94,6 +95,9 @@ spec:
               readOnly: true
             - name: tool-key-src
               mountPath: /secrets/tool
+              readOnly: true
+            - name: age-key-src
+              mountPath: /secrets/age
               readOnly: true
             - name: lab-config
               mountPath: /lab-config
@@ -140,6 +144,13 @@ spec:
               value: /etc/agent-runtime/keys/caller-apigw.pem
             - name: CALLER_SIGNING_KID
               value: lab-apigw-1
+            # The same age identity the runtime reads (Secret
+            # input-age-identity), at the same staged path: the gateway
+            # opens the inputs the app encrypted to the runtime's
+            # /.well-known/age-recipient, so it must hold the same
+            # identity, never its own ephemeral.
+            - name: INPUT_AGE_IDENTITY_FILE
+              value: /etc/agent-runtime/keys/input-age-identity.key
             - name: MODELS
               value: qwen3.6-35b,qwen3.6-35b-extract
             - name: MODEL_CLASSES
@@ -288,6 +299,12 @@ spec:
             items:
               - key: tool-signing.pem
                 path: tool-signing.pem
+        - name: age-key-src
+          secret:
+            secretName: input-age-identity
+            items:
+              - key: input-age-identity.key
+                path: input-age-identity.key
         - name: nats-ca
           secret:
             secretName: nats-ca

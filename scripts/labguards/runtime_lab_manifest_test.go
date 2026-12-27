@@ -84,6 +84,8 @@ spec:
         - name: runtime
           image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0@sha256:4444444444444444444444444444444444444444444444444444444444444444
           env:
+            - name: INPUT_AGE_IDENTITY_FILE
+              value: /etc/agent-runtime/keys/input-age-identity.key
             - name: NATS_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -122,6 +124,9 @@ spec:
         - name: caller-keys
           secret:
             secretName: caller-keys-runtime
+        - name: age-key
+          secret:
+            secretName: input-age-identity
         - name: openbao-token
           projected:
             sources:
@@ -142,6 +147,8 @@ spec:
         - name: apigw
           image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0@sha256:6666666666666666666666666666666666666666666666666666666666666666
           env:
+            - name: INPUT_AGE_IDENTITY_FILE
+              value: /etc/agent-runtime/keys/input-age-identity.key
             - name: OPENBAO_ADDR
               value: https://192.168.10.243:8200
             - name: OPENBAO_AUTH
@@ -155,6 +162,9 @@ spec:
             - name: OPENBAO_TRANSIT_MOUNT
               value: ar-transit
       volumes:
+        - name: age-key
+          secret:
+            secretName: input-age-identity
         - name: openbao-token
           projected:
             sources:
@@ -237,6 +247,8 @@ spec:
         - name: runtime
           image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0
           env:
+            - name: INPUT_AGE_IDENTITY_FILE
+              value: /etc/agent-runtime/keys/input-age-identity.key
             - name: OPENBAO_ADDR
               value: https://192.168.10.243:8200
             - name: OPENBAO_AUTH
@@ -255,6 +267,9 @@ spec:
                   name: nats-accounts
                   key: NATS_RUNTIME_PASSWORD
       volumes:
+        - name: age-key
+          secret:
+            secretName: input-age-identity
         - name: openbao-token
           projected:
             sources:
@@ -286,6 +301,8 @@ spec:
         - name: apigw
           image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0
           env:
+            - name: INPUT_AGE_IDENTITY_FILE
+              value: /etc/agent-runtime/keys/input-age-identity.key
             - name: OPENBAO_ADDR
               value: https://192.168.10.243:8200
             - name: OPENBAO_AUTH
@@ -299,6 +316,9 @@ spec:
             - name: OPENBAO_TRANSIT_MOUNT
               value: ar-transit
       volumes:
+        - name: age-key
+          secret:
+            secretName: input-age-identity
         - name: openbao-token
           projected:
             sources:
@@ -753,6 +773,60 @@ spec:
 				"      containers:\n        - name: gateway\n          image:"),
 			want: `rendered: Deployment/apigw ships no container named "apigw" to hold the OpenBao login in`,
 		},
+		{
+			name: "rendered apigw without its input age identity file",
+			rendered: mutateRuntimeLab(
+				"- name: INPUT_AGE_IDENTITY_FILE\n              value: /etc/agent-runtime/keys/input-age-identity.key\n            - name: OPENBAO_ADDR",
+				"- name: OPENBAO_ADDR"),
+			want: `rendered: Deployment/apigw container/apigw sets no INPUT_AGE_IDENTITY_FILE; the agent-runtime-lab policy requires the shared input age identity`,
+		},
+		{
+			name: "rendered runtime without its input age identity file",
+			rendered: mutateRuntimeLab(
+				"- name: INPUT_AGE_IDENTITY_FILE\n              value: /etc/agent-runtime/keys/input-age-identity.key\n            - name: NATS_PASSWORD",
+				"- name: NATS_PASSWORD"),
+			want: `rendered: Deployment/runtime container/runtime sets no INPUT_AGE_IDENTITY_FILE; the agent-runtime-lab policy requires the shared input age identity`,
+		},
+		{
+			name: "rendered runtime pointing its input age identity somewhere else",
+			rendered: mutateRuntimeLab(
+				"              value: /etc/agent-runtime/keys/input-age-identity.key\n            - name: NATS_PASSWORD",
+				"              value: /etc/agent-runtime/ephemeral.key\n            - name: NATS_PASSWORD"),
+			want: `rendered: Deployment/runtime container/runtime sets INPUT_AGE_IDENTITY_FILE, want "/etc/agent-runtime/keys/input-age-identity.key"`,
+		},
+		{
+			name:     "raw apigw without its input age identity file",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"- name: INPUT_AGE_IDENTITY_FILE\n              value: /etc/agent-runtime/keys/input-age-identity.key\n            - name: OPENBAO_ADDR", "- name: OPENBAO_ADDR", 1),
+			}),
+			want: `apigw-deployment.yaml: Deployment/apigw container/apigw sets no INPUT_AGE_IDENTITY_FILE; the agent-runtime-lab policy requires the shared input age identity`,
+		},
+		{
+			name: "rendered apigw staging the identity from a different Secret",
+			rendered: mutateRuntimeLab(
+				"              value: ar-transit\n      volumes:\n        - name: age-key\n          secret:\n            secretName: input-age-identity",
+				"              value: ar-transit\n      volumes:\n        - name: age-key\n          secret:\n            secretName: caller-keys-apigw"),
+			want: `rendered: Deployment/apigw mounts no input-age-identity Secret volume; the shared input age identity must be staged from exactly that Secret`,
+		},
+		{
+			name: "rendered runtime staging the identity from a different Secret",
+			rendered: mutateRuntimeLab(
+				"        - name: age-key\n          secret:\n            secretName: input-age-identity",
+				"        - name: age-key\n          secret:\n            secretName: caller-keys-runtime"),
+			want: `rendered: Deployment/runtime mounts no input-age-identity Secret volume; the shared input age identity must be staged from exactly that Secret`,
+		},
+		{
+			name:     "raw apigw staging the identity from a different Secret",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"              value: ar-transit\n      volumes:\n        - name: age-key\n          secret:\n            secretName: input-age-identity",
+					"              value: ar-transit\n      volumes:\n        - name: age-key\n          secret:\n            secretName: caller-keys-apigw", 1),
+			}),
+			want: `apigw-deployment.yaml: Deployment/apigw mounts no input-age-identity Secret volume; the shared input age identity must be staged from exactly that Secret`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -833,6 +907,12 @@ func TestRuntimeLabGuardNeverEchoesFoundValues(t *testing.T) {
 					"image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0", "image: zot.home.laenen.ai/agent-runtime/"+foundValueCanary+":latest", 1),
 			}),
 			want: `runtime-deployment.yaml: Deployment/runtime container/runtime image uses the floating :latest tag`,
+		},
+		{
+			name: "canary as the rendered runtime's input age identity path",
+			rendered: mutateRuntimeLab("              value: /etc/agent-runtime/keys/input-age-identity.key\n            - name: NATS_PASSWORD",
+				"              value: "+foundValueCanary+"\n            - name: NATS_PASSWORD"),
+			want: `rendered: Deployment/runtime container/runtime sets INPUT_AGE_IDENTITY_FILE, want "/etc/agent-runtime/keys/input-age-identity.key"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

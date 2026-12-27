@@ -58,7 +58,8 @@ spec:
         # readable by group or other, and a Secret volume cannot be mode 0600
         # and owned by this pod's uid at once. Stage the key files into a
         # tmpfs emptyDir with exact modes; only public material is ever in a
-        # committed file.
+        # committed file. The input age identity joins the same regime: one
+        # identity shared with apigw, staged 0600.
         - name: stage-keys
           image: zot.home.laenen.ai/agent-runtime/runtime:lab-r0
           imagePullPolicy: IfNotPresent
@@ -67,6 +68,7 @@ spec:
             - |
               install -m 0600 /secrets/caller/caller-runtime.pem /etc/agent-runtime/keys/caller-runtime.pem
               install -m 0600 /secrets/tool/tool-signing.pem /etc/agent-runtime/keys/tool-signing.pem
+              install -m 0600 /secrets/age/input-age-identity.key /etc/agent-runtime/keys/input-age-identity.key
               install -m 0644 /secrets/registry/caller-registry.json /etc/agent-runtime/keys/caller-registry.json
           securityContext:
             runAsNonRoot: true
@@ -87,6 +89,9 @@ spec:
               readOnly: true
             - name: tool-key-src
               mountPath: /secrets/tool
+              readOnly: true
+            - name: age-key-src
+              mountPath: /secrets/age
               readOnly: true
             - name: caller-registry-src
               mountPath: /secrets/registry
@@ -174,6 +179,14 @@ spec:
               value: lab-runtime-1
             - name: CALLER_REGISTRY_FILE
               value: /etc/agent-runtime/keys/caller-registry.json
+            # The lab's one age input identity (Secret input-age-identity),
+            # staged 0600 by the init container above. The runtime publishes
+            # its recipient at /.well-known/age-recipient; apigw opens the
+            # inputs the app encrypted to that recipient with the same file,
+            # so both processes must read one identity, never per-process
+            # ephemerals.
+            - name: INPUT_AGE_IDENTITY_FILE
+              value: /etc/agent-runtime/keys/input-age-identity.key
             # R0 serves the example skills from a ConfigMap; the shared
             # sealed skill store is configured too, but the dir source is
             # what a run reads.
@@ -277,6 +290,12 @@ spec:
             items:
               - key: tool-signing.pem
                 path: tool-signing.pem
+        - name: age-key-src
+          secret:
+            secretName: input-age-identity
+            items:
+              - key: input-age-identity.key
+                path: input-age-identity.key
         - name: caller-registry-src
           secret:
             secretName: caller-registry
