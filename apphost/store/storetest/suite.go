@@ -45,7 +45,7 @@ func newFixture(t *testing.T, factory func(*testing.T) store.Store) fixture {
 func newVersion(iss domain.Issuer, tenant domain.Tenant, name domain.QualifiedName, hash domain.SkillHash, at time.Time) store.NewVersion {
 	return store.NewVersion{
 		Issuer: iss, Tenant: tenant, Name: name, Hash: hash,
-		SkillMD: "body", BlobKey: "bundle", SizeBytes: 1,
+		SkillMD: "body", BlobKey: "bundle", SizeBytes: 1, Signature: make([]byte, ed25519.SignatureSize),
 		PublishedBy: "publisher", PublishedAt: at,
 	}
 }
