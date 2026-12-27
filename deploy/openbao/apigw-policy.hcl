@@ -29,9 +29,12 @@
 #     does not match, so the read is granted on its own line.
 #
 # It is deliberately granted nothing else: no encrypt (the gateway never
-# calls WrapDEK), no rewrap, no rotate, no delete or key config (the journal
-# erasers that call DestroyKEK are not wired into the gateway), no model-keys
-# and no runtime KV read — those belong to the runtime's own identity.
+# calls WrapDEK), no rewrap, and on the key path no delete, no export and
+# no config deletion (the journal erasers that call DestroyKEK are not
+# wired into the gateway). The create + update grant on the key path does
+# also permit key config and rotate, as the comment on that grant records;
+# every other capability stays refused. No model-keys and no runtime KV
+# read — those belong to the runtime's own identity.
 
 path "transit/datakey/plaintext/kek-agent-runtime-*" {
   capabilities = ["update"]
