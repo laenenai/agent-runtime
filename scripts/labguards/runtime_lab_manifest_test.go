@@ -23,6 +23,12 @@ metadata:
   namespace: agent-runtime-lab
 ---
 apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: apigw
+  namespace: agent-runtime-lab
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: restate
@@ -129,6 +135,12 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: toolgw
+  namespace: agent-runtime-lab
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: apigw
   namespace: agent-runtime-lab
 `,
 	"runtime-deployment.yaml": `apiVersion: apps/v1
@@ -312,17 +324,17 @@ resources:
 			want: `containers/runtime image is not digest-pinned: "zot.home.laenen.ai/agent-runtime/runtime:lab-r0"`,
 		},
 		{
-			name:     "service account outside the fixed pair",
+			name:     "service account outside the fixed set",
 			rendered: mutateRuntimeLab("kind: ServiceAccount\nmetadata:\n  name: toolgw", "kind: ServiceAccount\nmetadata:\n  name: extra"),
-			want:     `rendered: ServiceAccount/extra is not one of the agent-runtime-lab service accounts runtime, toolgw`,
+			want:     `rendered: ServiceAccount/extra is not one of the agent-runtime-lab service accounts runtime, toolgw, apigw`,
 		},
 		{
-			name:     "service account in a raw manifest outside the fixed pair",
+			name:     "service account in a raw manifest outside the fixed set",
 			rendered: runtimeLabRendered,
 			raw: runtimeLabTree(map[string]string{
 				"serviceaccounts.yaml": "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: artctl\n  namespace: agent-runtime-lab\n",
 			}),
-			want: `serviceaccounts.yaml: ServiceAccount/artctl is not one of the agent-runtime-lab service accounts runtime, toolgw`,
+			want: `serviceaccounts.yaml: ServiceAccount/artctl is not one of the agent-runtime-lab service accounts runtime, toolgw, apigw`,
 		},
 		{
 			name:     "cluster-scoped object",

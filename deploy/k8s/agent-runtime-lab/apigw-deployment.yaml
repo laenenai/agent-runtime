@@ -45,6 +45,9 @@ spec:
         app.kubernetes.io/name: apigw
         app.kubernetes.io/part-of: agent-runtime
     spec:
+      serviceAccountName: apigw
+      # No token is ever mounted implicitly: the only ServiceAccount token is
+      # the projected, expiring one the OpenBao login reads below.
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -159,6 +162,26 @@ spec:
                 secretKeyRef:
                   name: nats-accounts
                   key: NATS_GATEWAY_KEYS_PASSWORD
+            # OpenBao: the same Kubernetes login the runtime performs, with
+            # this Deployment's own identity. The gateway's role (ar-apigw)
+            # holds only the transit operations the workspace envelope needs
+            # (deploy/openbao/apigw-policy.hcl): it mints and unwraps DEKs
+            # under the ar-transit mount and nothing else. The CA comes from
+            # the homelab-owned openbao-ca ConfigMap; no token is committed.
+            - name: OPENBAO_ADDR
+              value: https://192.168.10.243:8200
+            - name: OPENBAO_AUTH
+              value: kubernetes
+            - name: OPENBAO_K8S_MOUNT
+              value: kubernetes-pn55
+            - name: OPENBAO_K8S_ROLE
+              value: ar-apigw
+            - name: OPENBAO_K8S_JWT_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            - name: OPENBAO_CACERT
+              value: /etc/agent-runtime/openbao/ca.crt
+            - name: OPENBAO_TRANSIT_MOUNT
+              value: ar-transit
             # TODO(observability): OTLP stays disabled; see
             # runtime-deployment.yaml.
           ports:
@@ -212,6 +235,12 @@ spec:
             - name: nats-ca
               mountPath: /etc/agent-runtime/nats
               readOnly: true
+            - name: openbao-ca
+              mountPath: /etc/agent-runtime/openbao
+              readOnly: true
+            - name: openbao-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
       volumes:
         - name: keys
           emptyDir:
@@ -259,3 +288,17 @@ spec:
             items:
               - key: ca.pem
                 path: ca.pem
+        - name: openbao-ca
+          configMap:
+            name: openbao-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        # The projected, expiring ServiceAccount token the OpenBao login
+        # reads; the only token this pod ever sees.
+        - name: openbao-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600

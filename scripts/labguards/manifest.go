@@ -68,7 +68,7 @@ var labPolicies = map[string]labPolicy{
 		namespacedKinds: []string{
 			"ConfigMap", "DaemonSet", "Deployment", "Job", "Service", "ServiceAccount", "StatefulSet",
 		},
-		serviceAccounts: []string{"runtime", "toolgw"},
+		serviceAccounts: []string{"runtime", "toolgw", "apigw"},
 		referenceableSecrets: map[string]bool{
 			// The homelab-owned S3 Secret of the lab test app.
 			"agent-runtime-lab-s3": true,
