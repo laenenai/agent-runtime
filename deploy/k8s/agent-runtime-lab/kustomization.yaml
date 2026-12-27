@@ -13,7 +13,6 @@ resources:
   - runtime-deployment.yaml
   - apigw-deployment.yaml
   - toolsd-deployment.yaml
-  - toolgw-deployment.yaml
   - apply-issuers-job.yaml
   - apply-tools-job.yaml
   - register-restate-job.yaml

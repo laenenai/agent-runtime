@@ -297,7 +297,7 @@ fi
 say "rendering the manifests"
 lab_run 30s "${kube[@]}" kustomize deploy/k8s/agent-runtime-lab > "$rendered"
 # The committed kustomization must carry exactly the digests of the last build.
-for var in RUNTIME_IMAGE APIGW_IMAGE TOOLSD_IMAGE TOOLGW_IMAGE LAB_OPS_IMAGE RESTATE_IMAGE; do
+for var in RUNTIME_IMAGE APIGW_IMAGE TOOLSD_IMAGE LAB_OPS_IMAGE RESTATE_IMAGE; do
   ref="${!var}"
   case "$ref" in
     *@sha256:*) ;;
@@ -351,16 +351,9 @@ unsuspend apply-tools
 say "registering the runtime endpoint with restate"
 unsuspend register-restate
 
-# toolgw is last: its component registration in cmd/agent-runtime is still
-# pending (see the toolgw plan), so a not-ready toolgw must not block the rest
-# of the deploy. The failure is aggregated into the exit status.
-fail=0
-say "waiting for toolgw"
-if ! lab_run 200s "${kube[@]}" -n "$namespace" rollout status deployment/toolgw --timeout=180s; then
-  echo 'lab runtime deploy: WARNING toolgw is not ready (expected until the serve toolgw component registration lands in cmd/agent-runtime); everything else is deployed' >&2
-  fail=1
-fi
-
+# Every Deployment this set ships was waited for above, and any rollout
+# failure fails the script (set -e). toolgw arrives when `serve toolgw` is
+# registered in cmd/agent-runtime (backlog): until then there is no toolgw
+# object to wait for.
 say "final status"
 lab_run 30s "${kube[@]}" -n "$namespace" get statefulset,deployments,jobs,pods -o wide
-exit "$fail"

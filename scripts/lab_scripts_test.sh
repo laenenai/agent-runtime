@@ -173,7 +173,7 @@ fi
 while IFS= read -r file; do
   # Comment lines are stripped first: the bans are about references and
   # values, and the manifests legitimately explain the ban in comments.
-  for text in 'OPENBAO_TOKEN' 'DEV_AUTH' ':latest' 'namespace: sandboxd-lab' 'LITELLM_API_KEY'; do
+  for text in 'OPENBAO_TOKEN' 'DEV_AUTH' ':latest' 'namespace: sandboxd-lab' 'LITELLM_API_KEY' 'MCP_GATEWAY_URL' 'MCP_TARGETS'; do
     if grep -v '^[[:space:]]*#' "$file" | grep -Fq -- "$text"; then
       err "$file must not contain: $text"
     fi
@@ -270,8 +270,8 @@ for text in \
   'delete job "$job" --ignore-not-found --wait=true' \
   'rollout status statefulset/restate' \
   'rollout status deployment/runtime' \
+  'rollout status deployment/toolsd' \
   'rollout status deployment/apigw' \
-  'rollout status deployment/toolgw' \
   'patch job "$1" --type=json' \
   'wait --for=condition=complete "job/$1" --timeout=120s' \
   'date -u +%Y-%m-%dT%H:%M:%SZ' \
@@ -287,9 +287,13 @@ done
 # LITELLM_API_KEY. A Secret value never travels in argv: --from-literal is
 # banned outright, so every value reaches kubectl through a 0600 file in the
 # trap-cleaned work dir.
-for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '-o yaml" | cat' 'delete namespace' 'apply -f deploy/k8s/agent-runtime-lab/namespace' 'openobserve-otlp' '--from-literal' 'LITELLM_API_KEY'; do
+# toolgw ships no objects in R0: no toolgw Deployment may come back silently
+# (the rollout wait and the TOOLGW_IMAGE digest check would both break), and
+# the runtime's MCP settings that pointed at it stay unset.
+for text in 'OPENBAO_TOKEN' 'set -x' 'kubectl config' '-o yaml" | cat' 'delete namespace' 'apply -f deploy/k8s/agent-runtime-lab/namespace' 'openobserve-otlp' '--from-literal' 'LITELLM_API_KEY' 'rollout status deployment/toolgw' 'TOOLGW_IMAGE'; do
   forbid_literal "$runtime_deploy" "$text"
 done
+forbid_literal "$runtime_lab_dir/kustomization.yaml" 'toolgw-deployment'
 # The issuer and operator pins are deploy-time values: placeholders are the
 # committed form, and nothing may pre-fill them.
 require_literal "$runtime_lab_dir/issuers.yaml" 'client_cert_sha256: "@LAB_APP_CLIENT_CERT_SHA256@"'

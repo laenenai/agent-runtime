@@ -160,13 +160,12 @@ spec:
                 secretKeyRef:
                   name: restate-identity-public
                   key: publickey
-            # MCP tools go through toolgw; tokens are minted with the staged
-            # tool signing key and verified by toolgw/toolsd against the JWKS
-            # this process serves on /.well-known/jwks.json.
-            - name: MCP_GATEWAY_URL
-              value: http://toolgw:13010/mcp
-            - name: MCP_TARGETS
-              value: toolsd
+            # MCP stays off in R0: toolgw (the only MCP gateway this lab
+            # would use) ships no objects until `serve toolgw` is registered
+            # in cmd/agent-runtime, so MCP_GATEWAY_URL and MCP_TARGETS stay
+            # unset and every MCP tool call fails closed. The tool-token
+            # signing key below still feeds the JWKS toolsd verifies
+            # against.
             - name: TOOL_SIGNING_KEY_FILE
               value: /etc/agent-runtime/keys/tool-signing.pem
             - name: CALLER_SIGNING_KEY_FILE
