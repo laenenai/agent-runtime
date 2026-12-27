@@ -32,6 +32,30 @@ func archRead(t *testing.T, rel string) string {
 	return string(data)
 }
 
+// archNamesCmdDir reports whether the page names cmd/<name> as a whole
+// word. A plain substring check is not enough: cmd/sandboxd-lab must not
+// satisfy the check for cmd/sandboxd, so a mention counts only when the
+// byte after it cannot continue a directory name.
+func archNamesCmdDir(page, name string) bool {
+	needle := "cmd/" + name
+	for i := 0; ; {
+		j := strings.Index(page[i:], needle)
+		if j < 0 {
+			return false
+		}
+		i += j + len(needle)
+		if i >= len(page) || !isNameByte(page[i]) {
+			return true
+		}
+	}
+}
+
+// isNameByte reports whether c can continue a directory name.
+func isNameByte(c byte) bool {
+	return c == '-' || c == '_' ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 // TestArchitectureDocsCoverRepo pins the three architecture pages to the
 // repository: every binary under cmd/ is named in map.html, every ADR is
 // linked from it, every relative link in the three files resolves, and every
@@ -51,7 +75,7 @@ func TestArchitectureDocsCoverRepo(t *testing.T) {
 			if !e.IsDir() {
 				continue
 			}
-			if name := e.Name(); !strings.Contains(m, "cmd/"+name) {
+			if name := e.Name(); !archNamesCmdDir(m, name) {
 				t.Errorf("docs/architecture/map.html does not name cmd/%s", name)
 			}
 		}

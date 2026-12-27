@@ -422,8 +422,8 @@ const STATUS = [
   ["Firecracker fleet hardening", "planned", "12 Talos nodes: snapshots, warm pools"],
 ];
 // Every binary in cmd/, one line each. The conformance test
-// (TestArchitectureDocsCoverRepo) fails if a directory appears under cmd/
-// without a row here.
+// (TestArchitectureDocsCoverRepo) fails if a cmd/ directory is not named
+// anywhere on this page; this table is where every binary belongs.
 const BINARIES = [
   ["cmd/agent-runtime", "The server binary: agent-runtime serve <all|component…> runs server components; today the three Standalone Restate-edge components"],
   ["cmd/runtime", "The Restate endpoint: Thread, Run and SandboxSession services, run signals, approval delivery and AppControl, behind signed gates"],

@@ -151,11 +151,11 @@ Decided 2026-12-15: agent-runtime does **not** use `laenenai/iam` or Cedar. The 
 
 ## 3. Run modes
 
-Every server binary decides how cautious to be from one variable at start-up: `RUNTIME_ENV` — empty, `dev` and `development` mean development, `production` means production, and any other value is a **start-up error, not a silent fall back** (`cmd/runtime`, `cmd/apigw`, `cmd/artctl`; `cmd/bridge` accepts `production`, `development` or empty). A typo must not quietly disable the production checks. What production refuses or changes, per binary:
+Every server binary decides how cautious to be from one variable at start-up: `RUNTIME_ENV` — empty, `dev` and `development` mean development, `production` means production, and any other value is a **start-up error, not a silent fall back** (`cmd/runtime`, `cmd/apigw`, `cmd/artctl`; `cmd/bridge` accepts the same values, and its own error message names `production`, `development` or empty). A typo must not quietly disable the production checks. What production refuses or changes, per binary:
 
 | Binary | Production refuses or changes |
 |---|---|
-| `cmd/runtime` | Refuses to start without the shared skill store's own NATS credentials (`SKILL_STORE_NATS_CREDS`; a user and password are refused), without a key manager, and without its caller key and registry. A skill store connection that can see the run-events stream is refused: it must be in the SKILLS account. |
+| `cmd/runtime` | Refuses to start without the shared skill store's own NATS credentials (`SKILL_STORE_NATS_CREDS`; a user and password are refused), and without its caller key and registry. A skill store connection that can see the run-events stream is refused: it must be in the SKILLS account. (The OpenBao key manager is not a production-only rule: a runtime with no key manager can neither read nor write the workspace, so it refuses to start in development too.) |
 | `cmd/apigw` | Refuses to start without `OPERATORS_FILE` in which every operator pins a client certificate; without the TLS listener (`APIGW_TLS_CERT_FILE`, `APIGW_TLS_KEY_FILE`, `APIGW_CLIENT_CA_FILE`); without `TOOL_SIGNING_KEY_FILE` (the app-protocol signing key); without the gateway's caller key (`CALLER_SIGNING_KEY_FILE` or `CALLER_SIGNING_KEY_BAO`). The development loopback operator rule (below) is closed. |
 | `cmd/bridge` | Refuses to start without the bridge caller key (`CALLER_SIGNING_KEY_BAO`, or a key file). A development bridge without one runs unsigned, and the runtime refuses every result it delivers. |
 | `cmd/artctl` | `issuers apply` shows a diff and requires `--confirm` for any removal; operator commands present the pinned certificate (`ARTCTL_CLIENT_CERT`, `ARTCTL_CLIENT_CERT_KEY`). |
