@@ -38,6 +38,15 @@ path "transit/keys/kek-agent-runtime-*/rotate" {
   capabilities = ["update"]
 }
 
+# openbaotransit's refuseIfDestroyed reads the destruction tombstone before
+# and after every wrap and unwrap. The tombstone is a transit key named
+# "destroyed-kek-agent-runtime-*", which the "kek-agent-runtime-*" glob above
+# does not match, so the read is granted on its own line. Without it every
+# operation fails with 403 instead of "not destroyed".
+path "transit/keys/destroyed-kek-agent-runtime-*" {
+  capabilities = ["read"]
+}
+
 # Per-app model keys (T-1) and the keyed tenancy tag are readable by the
 # runtime's own identity and by no app policy. The runtime only reads them; the
 # model-keys mount's contents are never written by this process.
