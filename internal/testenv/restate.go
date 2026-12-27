@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,13 +31,56 @@ import (
 // passing test and the manual stack disagree about nothing.
 const restateImage = "restatedev/restate:1.8.1"
 
-// restateStartAttempts bounds how often RestateEndpoint retries a container
-// start that failed for an infrastructure reason.
-const restateStartAttempts = 3
+const (
+	// restateStartAttempts bounds how often RestateEndpoint retries a container
+	// start that failed for an infrastructure reason.
+	restateStartAttempts       = 3
+	restateStartAttemptTimeout = 4 * time.Minute
+
+	// restateRegisterAttempts bounds discovery retries while a freshly created
+	// SSH tunnel starts passing valid HTTP responses.
+	restateRegisterAttempts = 3
+	restateRegisterBackoff  = 100 * time.Millisecond
+)
 
 // restateAdmins maps an ingress base URL to the admin base URL of the same
 // container, so a test can read application state through the admin query API.
 var restateAdmins sync.Map
+
+// restateRun starts one Restate container and its host-port forwarding sidecar.
+// Tests replace it to exercise the retry lifecycle without a Docker daemon.
+var restateRun = func(ctx context.Context, port int) (testcontainers.Container, error) {
+	return testcontainers.Run(ctx, restateImage,
+		testcontainers.WithExposedPorts("8080/tcp", "9070/tcp"),
+		testcontainers.WithHostPortAccess(port),
+		testcontainers.WithWaitStrategy(
+			wait.ForHTTP("/health").WithPort("9070/tcp").WithStartupTimeout(60*time.Second),
+		),
+	)
+}
+
+// startRestate gives every start attempt its own deadline. Reusing a failed
+// attempt's context makes the remaining attempts fail with the old deadline
+// instead of giving Docker a fresh chance on a loaded host.
+func startRestate(t *testing.T, ctx context.Context, port int) (testcontainers.Container, error) {
+	t.Helper()
+	var ctr testcontainers.Container
+	var err error
+	for attempt := 1; attempt <= restateStartAttempts; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, restateStartAttemptTimeout)
+		ctr, err = restateRun(attemptCtx, port)
+		cancel()
+		if err == nil {
+			return ctr, nil
+		}
+		_ = testcontainers.TerminateContainer(ctr) // nil-safe; removes a half-started container
+		t.Logf("testenv: start Restate (attempt %d/%d): %v", attempt, restateStartAttempts, err)
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, err
+}
 
 // RestateEndpoint serves defs from this process and returns an ingress client
 // for a Restate container registered against it.
@@ -84,7 +128,7 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 		t.Fatalf("testenv: service port %q: %v", portStr, err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), restateStartAttemptTimeout)
 	defer cancel()
 
 	// Starting Restate with host port access also starts testcontainers' sshd
@@ -92,21 +136,7 @@ func RestateEndpoint(t *testing.T, defs ...restate.ServiceDefinition) restatex.I
 	// builds) that helper's readiness check can time out even though nothing
 	// is wrong, which made the merge gate fail at random. Retry the whole
 	// start a bounded number of times, removing any half-started container.
-	var ctr testcontainers.Container
-	for attempt := 1; attempt <= restateStartAttempts; attempt++ {
-		ctr, err = testcontainers.Run(ctx, restateImage,
-			testcontainers.WithExposedPorts("8080/tcp", "9070/tcp"),
-			testcontainers.WithHostPortAccess(port),
-			testcontainers.WithWaitStrategy(
-				wait.ForHTTP("/health").WithPort("9070/tcp").WithStartupTimeout(60*time.Second),
-			),
-		)
-		if err == nil {
-			break
-		}
-		_ = testcontainers.TerminateContainer(ctr) // nil-safe; removes a half-started container
-		t.Logf("testenv: start Restate (attempt %d/%d): %v", attempt, restateStartAttempts, err)
-	}
+	ctr, err := startRestate(t, ctx, port)
 	if err != nil {
 		t.Fatalf("testenv: start Restate: %v", err)
 	}
@@ -210,21 +240,39 @@ func register(ctx context.Context, adminBase, uri string) error {
 		return fmt.Errorf("encode request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, adminBase+"/deployments", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("call admin API: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+	for attempt := 1; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, adminBase+"/deployments", bytes.NewReader(body))
+		if err != nil {
+			return fmt.Errorf("build request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return fmt.Errorf("call admin API: %w", err)
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode <= 299 {
+			_ = resp.Body.Close()
+			return nil
+		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("admin API returned %d: %s", resp.StatusCode, b)
+		_ = resp.Body.Close()
+		adminErr := fmt.Errorf("admin API returned %d: %s", resp.StatusCode, b)
+		if !bytes.Contains(b, []byte("[META0003]")) || attempt >= restateRegisterAttempts {
+			return adminErr
+		}
+
+		// Restate's discovery request is the first HTTP round trip through the
+		// new SSH tunnel. A bounded retry probes that same path again instead of
+		// treating the tunnel's first invalid response as a permanent deployment
+		// error. No other admin failure is retried.
+		timer := time.NewTimer(time.Duration(attempt) * restateRegisterBackoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return errors.Join(adminErr, fmt.Errorf("wait to retry registration: %w", ctx.Err()))
+		case <-timer.C:
+		}
 	}
-	return nil
 }
 
 // RestateAdminURL returns the admin API base URL of the Restate container
