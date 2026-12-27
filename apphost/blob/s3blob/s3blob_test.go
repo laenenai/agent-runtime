@@ -18,6 +18,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
+	"github.com/laenenai/agent-runtime/apphost/apphosttest"
 	"github.com/laenenai/agent-runtime/apphost/blob"
 	"github.com/laenenai/agent-runtime/apphost/blob/blobtest"
 	"github.com/laenenai/agent-runtime/apphost/blob/s3blob"
@@ -144,6 +145,34 @@ func TestS3blobConforms(t *testing.T) {
 			t.Fatalf("raw write: %v", err)
 		}
 	}))
+}
+
+// TestS3blobConfigRedaction pins that s3blob.Config, which names an S3
+// endpoint, a bucket and static credentials, renders as a fixed redaction
+// marker in every way Go can render it. The endpoint and the bucket are on
+// the never-log list (ADR 0010 §11), and the credentials are key material.
+func TestS3blobConfigRedaction(t *testing.T) {
+	cfg := s3blob.Config{
+		Endpoint:    "https://s3.canary-endpoint.example:9443",
+		Bucket:      "canary-bucket-4f2d81",
+		Region:      "canary-region-7c5e19",
+		Credentials: config.NewS3Credentials("canary-access-9d37f2", "canary-secret-q81x6m"),
+		Secure:      true,
+	}
+	if cfg.Endpoint != "https://s3.canary-endpoint.example:9443" || cfg.Bucket != "canary-bucket-4f2d81" {
+		t.Fatal("Config fields lost their values")
+	}
+	for _, material := range []string{
+		"https://s3.canary-endpoint.example:9443",
+		"s3.canary-endpoint.example",
+		"canary-bucket-4f2d81",
+		"canary-region-7c5e19",
+		"canary-access-9d37f2",
+		"canary-secret-q81x6m",
+	} {
+		apphosttest.NoSecretLeaksInAnyRendering(t, cfg, []byte(material))
+	}
+	apphosttest.RendersOnlyARedactionMarker(t, cfg)
 }
 
 // TestS3blobErrorsHideURL pins that a failing backend surfaces as an

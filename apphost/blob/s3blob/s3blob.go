@@ -11,9 +11,11 @@ package s3blob
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 
 	"github.com/minio/minio-go/v7"
@@ -25,14 +27,32 @@ import (
 
 var errInvalidKey = errors.New("apphost/blob/s3blob: invalid key")
 
-// Config is the S3 endpoint, bucket and static credentials. The endpoint and
-// the bucket never appear in an error this package returns.
+// Config is the S3 endpoint, bucket and static credentials. It renders as a
+// fixed redaction marker: the endpoint and the bucket are on ADR 0010 §11's
+// never-log list, and the credentials are key material.
 type Config struct {
 	Endpoint    string
 	Bucket      string
 	Region      string
 	Credentials config.S3Credentials
 	Secure      bool
+}
+
+// String redacts Config because it names an S3 endpoint, a bucket and static
+// credentials.
+func (c Config) String() string { return "s3blob.Config(redacted)" }
+
+// Format redacts every fmt verb because Config names an S3 endpoint.
+func (c Config) Format(state fmt.State, _ rune) { writeRedacted(state, c.String()) }
+
+// MarshalJSON redacts Config rather than serialising the endpoint and bucket.
+func (c Config) MarshalJSON() ([]byte, error) { return json.Marshal(c.String()) }
+
+// LogValue redacts Config in structured logs.
+func (c Config) LogValue() slog.Value { return slog.StringValue(c.String()) }
+
+func writeRedacted(state fmt.State, placeholder string) {
+	_, _ = io.WriteString(state, placeholder)
 }
 
 // Store is a blob.Store over one S3 bucket.
