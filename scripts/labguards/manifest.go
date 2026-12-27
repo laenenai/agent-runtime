@@ -418,7 +418,7 @@ func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, p
 		auditForbiddenSettings(g, object, policy)
 		auditService(g, object, source, ns, policy)
 		auditDeploymentName(g, object, source, ns, policy)
-		auditOpenBaoLogin(g, object, source, policy)
+		auditOpenBaoLogin(g, object, source, ns, policy)
 	}
 }
 
@@ -541,12 +541,16 @@ func auditRequiredDeployments(g *guard, rendered []map[string]any, ns string, po
 
 // auditOpenBaoLogin holds every Deployment the policy lists to the lab's
 // OpenBao login shape: it must run under its own ServiceAccount, carry the
-// Kubernetes auth settings with its own role, name the OpenBao address and
-// CA cert, and mount a projected ServiceAccount token that expires. A listed
-// Deployment missing any piece of the login fails, in the raw files and the
-// rendered stream alike — a guard that only forbade the token could not tell
-// a login that drifted from one that was never wired up at all.
-func auditOpenBaoLogin(g *guard, object map[string]any, source string, policy labPolicy) {
+// Kubernetes auth settings with its own role in its own main container —
+// the container named after the Deployment — and mount a projected
+// ServiceAccount token that expires. The login is audited on that one
+// container alone, never on a merge across containers: a sidecar's settings
+// must never stand in for the main container's login, and R0 refuses any
+// additional non-init container in these pods outright. A listed Deployment
+// missing any piece of the login fails, in the raw files and the rendered
+// stream alike — a guard that only forbade the token could not tell a login
+// that drifted from one that was never wired up at all.
+func auditOpenBaoLogin(g *guard, object map[string]any, source, ns string, policy labPolicy) {
 	if len(policy.openBaoDeployments) == 0 || scalarString(object["kind"]) != "Deployment" {
 		return
 	}
@@ -569,10 +573,32 @@ func auditOpenBaoLogin(g *guard, object map[string]any, source string, policy la
 		return
 	}
 	if account := scalarString(spec["serviceAccountName"]); account != login.serviceAccount {
-		g.fail("%s runs under serviceAccountName %s, want %s",
-			label, inspectValue(account), strconv.Quote(login.serviceAccount))
+		g.fail("%s runs under a serviceAccountName other than %s", label, strconv.Quote(login.serviceAccount))
 	}
-	env := containerEnv(spec)
+	var main map[string]any
+	containers, _ := spec["containers"].([]any)
+	for _, entry := range containers {
+		container, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if scalarString(container["name"]) == name {
+			main = container
+			continue
+		}
+		g.fail("%s container/%s is an additional non-init container beside the login's main one; the %s policy refuses it in R0",
+			label, scalarString(container["name"]), ns)
+	}
+	if main == nil {
+		g.fail("%s ships no container named %s to hold the OpenBao login in", label, strconv.Quote(name))
+		return
+	}
+	// The login's env is the main container's own: each setting below is
+	// checked against that one container, and a violation names the object,
+	// the container and the variable — never the value that was found, so a
+	// credential pasted into one of these fields cannot reach the logs.
+	containerLabel := label + " container/" + name
+	env := containerEnv(main)
 	for _, setting := range [...]struct{ name, value string }{
 		{"OPENBAO_AUTH", openBaoAuthMethod},
 		{"OPENBAO_K8S_MOUNT", openBaoKubernetesMount},
@@ -580,13 +606,13 @@ func auditOpenBaoLogin(g *guard, object map[string]any, source string, policy la
 		{"OPENBAO_TRANSIT_MOUNT", openBaoTransitMount},
 	} {
 		if env[setting.name] != setting.value {
-			g.fail("%s sets %s=%s, want %s",
-				label, setting.name, inspectValue(env[setting.name]), strconv.Quote(setting.value))
+			g.fail("%s sets %s, want %s",
+				containerLabel, setting.name, strconv.Quote(setting.value))
 		}
 	}
 	for _, required := range []string{"OPENBAO_ADDR", "OPENBAO_CACERT"} {
 		if env[required] == "" {
-			g.fail("%s sets no %s; the OpenBao Kubernetes login requires it", label, required)
+			g.fail("%s sets no %s; the OpenBao Kubernetes login requires it", containerLabel, required)
 		}
 	}
 	if !mountsExpiringSAToken(spec) {
@@ -899,25 +925,20 @@ func podSpec(object map[string]any) map[string]any {
 	return pod
 }
 
-// containerEnv collects a pod spec's main-container env entries as a name →
-// value map. Init and ephemeral containers are excluded: the OpenBao login
-// belongs to the long-running process.
-func containerEnv(spec map[string]any) map[string]string {
+// containerEnv collects one container's env entries as a name → value map.
+// The OpenBao login belongs to the long-running process, and to the one
+// container that runs it: the audit reads a single container's env, never a
+// merge across containers, so a sidecar's settings can never stand in for
+// the main container's login.
+func containerEnv(container map[string]any) map[string]string {
 	env := map[string]string{}
-	containers, _ := spec["containers"].([]any)
-	for _, entry := range containers {
-		container, ok := entry.(map[string]any)
+	items, _ := container["env"].([]any)
+	for _, item := range items {
+		setting, ok := item.(map[string]any)
 		if !ok {
 			continue
 		}
-		items, _ := container["env"].([]any)
-		for _, item := range items {
-			setting, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			env[scalarString(setting["name"])] = scalarString(setting["value"])
-		}
+		env[scalarString(setting["name"])] = scalarString(setting["value"])
 	}
 	return env
 }

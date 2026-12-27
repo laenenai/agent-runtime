@@ -669,12 +669,12 @@ spec:
 		{
 			name:     "rendered apigw without its OpenBao role",
 			rendered: mutateRuntimeLab("            - name: OPENBAO_K8S_ROLE\n              value: ar-apigw\n", ""),
-			want:     `rendered: Deployment/apigw sets OPENBAO_K8S_ROLE="", want "ar-apigw"`,
+			want:     `rendered: Deployment/apigw container/apigw sets OPENBAO_K8S_ROLE, want "ar-apigw"`,
 		},
 		{
 			name:     "rendered apigw claiming the runtime's OpenBao role",
 			rendered: mutateRuntimeLab("              value: ar-apigw", "              value: ar-runtime"),
-			want:     `rendered: Deployment/apigw sets OPENBAO_K8S_ROLE="ar-runtime", want "ar-apigw"`,
+			want:     `rendered: Deployment/apigw container/apigw sets OPENBAO_K8S_ROLE, want "ar-apigw"`,
 		},
 		{
 			name:     "raw apigw claiming the runtime's OpenBao role",
@@ -683,12 +683,12 @@ spec:
 				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
 					"value: ar-apigw", "value: ar-runtime", 1),
 			}),
-			want: `apigw-deployment.yaml: Deployment/apigw sets OPENBAO_K8S_ROLE="ar-runtime", want "ar-apigw"`,
+			want: `apigw-deployment.yaml: Deployment/apigw container/apigw sets OPENBAO_K8S_ROLE, want "ar-apigw"`,
 		},
 		{
 			name:     "rendered runtime without its OpenBao CA cert",
 			rendered: mutateRuntimeLab("            - name: OPENBAO_CACERT\n              value: /etc/agent-runtime/openbao/ca.crt\n", ""),
-			want:     `rendered: Deployment/runtime sets no OPENBAO_CACERT; the OpenBao Kubernetes login requires it`,
+			want:     `rendered: Deployment/runtime container/runtime sets no OPENBAO_CACERT; the OpenBao Kubernetes login requires it`,
 		},
 		{
 			name:     "raw runtime without its OpenBao CA cert",
@@ -697,37 +697,61 @@ spec:
 				"runtime-deployment.yaml": strings.Replace(runtimeLabRaw["runtime-deployment.yaml"],
 					"            - name: OPENBAO_CACERT\n              value: /etc/agent-runtime/openbao/ca.crt\n", "", 1),
 			}),
-			want: `runtime-deployment.yaml: Deployment/runtime sets no OPENBAO_CACERT; the OpenBao Kubernetes login requires it`,
+			want: `runtime-deployment.yaml: Deployment/runtime container/runtime sets no OPENBAO_CACERT; the OpenBao Kubernetes login requires it`,
 		},
 		{
 			name:     "rendered runtime without its OpenBao address",
 			rendered: mutateRuntimeLab("            - name: OPENBAO_ADDR\n              value: https://192.168.10.243:8200\n", ""),
-			want:     `rendered: Deployment/runtime sets no OPENBAO_ADDR; the OpenBao Kubernetes login requires it`,
+			want:     `rendered: Deployment/runtime container/runtime sets no OPENBAO_ADDR; the OpenBao Kubernetes login requires it`,
 		},
 		{
 			name:     "rendered runtime with a non-Kubernetes OpenBao auth method",
 			rendered: mutateRuntimeLab("              value: kubernetes\n", "              value: userpass\n"),
-			want:     `rendered: Deployment/runtime sets OPENBAO_AUTH="userpass", want "kubernetes"`,
+			want:     `rendered: Deployment/runtime container/runtime sets OPENBAO_AUTH, want "kubernetes"`,
 		},
 		{
 			name:     "rendered runtime pointing at another Kubernetes auth mount",
 			rendered: mutateRuntimeLab("              value: kubernetes-pn55\n", "              value: kubernetes-dev\n"),
-			want:     `rendered: Deployment/runtime sets OPENBAO_K8S_MOUNT="kubernetes-dev", want "kubernetes-pn55"`,
+			want:     `rendered: Deployment/runtime container/runtime sets OPENBAO_K8S_MOUNT, want "kubernetes-pn55"`,
 		},
 		{
 			name:     "rendered runtime with a foreign transit mount",
 			rendered: mutateRuntimeLab("              value: ar-transit\n", "              value: transit\n"),
-			want:     `rendered: Deployment/runtime sets OPENBAO_TRANSIT_MOUNT="transit", want "ar-transit"`,
+			want:     `rendered: Deployment/runtime container/runtime sets OPENBAO_TRANSIT_MOUNT, want "ar-transit"`,
 		},
 		{
 			name:     "rendered apigw running under the runtime's ServiceAccount",
 			rendered: mutateRuntimeLab("      serviceAccountName: apigw", "      serviceAccountName: runtime"),
-			want:     `rendered: Deployment/apigw runs under serviceAccountName "runtime", want "apigw"`,
+			want:     `rendered: Deployment/apigw runs under a serviceAccountName other than "apigw"`,
 		},
 		{
 			name:     "rendered runtime's projected token without an expiry",
 			rendered: mutateRuntimeLab("                  expirationSeconds: 3600\n", ""),
 			want:     `rendered: Deployment/runtime mounts no projected ServiceAccount token with an expirationSeconds; the OpenBao login needs the pod's own expiring credential`,
+		},
+		{
+			name: "rendered apigw with an env-less second container beside the login",
+			rendered: mutateRuntimeLab(
+				"            - name: OPENBAO_TRANSIT_MOUNT\n              value: ar-transit\n      volumes:",
+				"            - name: OPENBAO_TRANSIT_MOUNT\n              value: ar-transit\n        - name: sidecar\n          image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0@sha256:6666666666666666666666666666666666666666666666666666666666666666\n      volumes:"),
+			want: `rendered: Deployment/apigw container/sidecar is an additional non-init container beside the login's main one; the agent-runtime-lab policy refuses it in R0`,
+		},
+		{
+			name:     "raw apigw with an env-less second container beside the login",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"            - name: OPENBAO_TRANSIT_MOUNT\n              value: ar-transit\n      volumes:",
+					"            - name: OPENBAO_TRANSIT_MOUNT\n              value: ar-transit\n        - name: sidecar\n          image: zot.home.laenen.ai/agent-runtime/apigw:lab-r0\n      volumes:", 1),
+			}),
+			want: `apigw-deployment.yaml: Deployment/apigw container/sidecar is an additional non-init container beside the login's main one; the agent-runtime-lab policy refuses it in R0`,
+		},
+		{
+			name: "rendered apigw with its main container renamed",
+			rendered: mutateRuntimeLab(
+				"      containers:\n        - name: apigw\n          image:",
+				"      containers:\n        - name: gateway\n          image:"),
+			want: `rendered: Deployment/apigw ships no container named "apigw" to hold the OpenBao login in`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -744,6 +768,65 @@ spec:
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("checkManifest = %q, want a violation containing %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
+// foundValueCanary stands where a credential never belongs: each subtest of
+// TestRuntimeLabGuardNeverEchoesFoundValues plants it in one audited field,
+// and the violation that refusal produces must name the object, the
+// container and the variable — never the value that was found, which is
+// exactly where a leaked credential would end up.
+const foundValueCanary = "hvc-labguards-canary-4c61-never-echo"
+
+// TestRuntimeLabGuardNeverEchoesFoundValues drives one credential-like
+// canary per audited field. Every subtest asserts the refusal still fires
+// and that the canary appears in no violation line the guard prints.
+func TestRuntimeLabGuardNeverEchoesFoundValues(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		rendered string
+		raw      map[string]string
+		want     string
+	}{
+		{
+			name:     "canary as the rendered apigw OpenBao role",
+			rendered: mutateRuntimeLab("              value: ar-apigw\n", "              value: "+foundValueCanary+"\n"),
+			want:     `rendered: Deployment/apigw container/apigw sets OPENBAO_K8S_ROLE, want "ar-apigw"`,
+		},
+		{
+			name:     "canary as the raw apigw OpenBao role",
+			rendered: runtimeLabRendered,
+			raw: runtimeLabTree(map[string]string{
+				"apigw-deployment.yaml": strings.Replace(runtimeLabRaw["apigw-deployment.yaml"],
+					"value: ar-apigw", "value: "+foundValueCanary, 1),
+			}),
+			want: `apigw-deployment.yaml: Deployment/apigw container/apigw sets OPENBAO_K8S_ROLE, want "ar-apigw"`,
+		},
+		{
+			name:     "canary as the rendered apigw ServiceAccount",
+			rendered: mutateRuntimeLab("      serviceAccountName: apigw\n", "      serviceAccountName: "+foundValueCanary+"\n"),
+			want:     `rendered: Deployment/apigw runs under a serviceAccountName other than "apigw"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			raw := tc.raw
+			if raw == nil {
+				raw = runtimeLabRaw
+			}
+			renderedPath, manifestDir := manifestTree(t, tc.rendered, raw)
+			err := checkManifest(renderedPath, manifestDir)
+			if err == nil {
+				t.Fatalf("checkManifest passed the %q canary, want the violation", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("checkManifest = %q, want a violation containing %q", err.Error(), tc.want)
+			}
+			if strings.Contains(err.Error(), foundValueCanary) {
+				t.Fatalf("checkManifest echoed the planted canary: %s", err.Error())
 			}
 		})
 	}
