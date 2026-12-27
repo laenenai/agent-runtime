@@ -83,6 +83,32 @@ func NoSecretLeaksInAnyRendering(t *testing.T, v any, material []byte) {
 	})
 }
 
+// NoSecretLeaksInError asserts that no fmt rendering of err contains any of
+// canaries or an encoding of them. It deliberately checks only containment:
+// an error's text was fixed when it was assembled, so the four rendering
+// interfaces cannot make that text safe after the fact. Material-bearing
+// values that happen to implement error remain subject to
+// NoSecretLeaksInAnyRendering in full.
+func NoSecretLeaksInError(t *testing.T, err error, canaries ...[]byte) {
+	t.Helper()
+
+	t.Run("NoSecretLeaksInError", func(t *testing.T) {
+		for _, material := range canaries {
+			if len(material) < minMaterialLen {
+				t.Fatalf("material is %d bytes, want at least %d: a shorter sentinel makes this subtest a coin toss", len(material), minMaterialLen)
+			}
+			for _, verb := range leakVerbs {
+				out := fmt.Sprintf(verb, err)
+				for _, n := range leakNeedles(material) {
+					if n.contained(out) {
+						t.Errorf("fmt %s disclosed the material (as %s): %s", verb, n.what, out)
+					}
+				}
+			}
+		}
+	})
+}
+
 // missingInterface names one unimplemented redaction interface and the
 // rendering it would have controlled.
 type missingInterface struct {
@@ -95,18 +121,8 @@ type missingInterface struct {
 // behaviour on go1.27.3, not the godoc summary: fmt consults Stringer for %v,
 // %s, %q, %x and %X and for no other verb, which is why Formatter is required
 // rather than merely nice.
-//
-// An error is its own rendering: its text was fixed when it was assembled,
-// and no interface can redact it after the fact, so the interface half of
-// the discipline does not apply to one. The containment half applies in
-// full — an error's renderings are its text under the fmt verbs — and the
-// guarantee it checks must come from the code that builds the error, which
-// is why callers pass store and transport failures here.
 func missingRedactionInterfaces(v any) []missingInterface {
 	var missing []missingInterface
-	if _, ok := v.(error); ok {
-		return missing
-	}
 	if _, ok := v.(fmt.Stringer); !ok {
 		missing = append(missing, missingInterface{"fmt.Stringer", "%v, %s, %q, %x, %X, print and string concatenation"})
 	}
