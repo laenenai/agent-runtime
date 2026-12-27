@@ -6,8 +6,11 @@ package postgres
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"math"
 	"sort"
 	"strings"
@@ -25,11 +28,23 @@ import (
 
 var errValidation = errors.New("apphost/postgres: validation failed")
 
-// Config configures a Postgres store.
+// Config configures a Postgres store and always renders with its DSN redacted.
 type Config struct {
 	DSN      config.DSN
 	MaxConns int32
 }
+
+// String redacts Config because it transitively holds a DSN.
+func (c Config) String() string { return "postgres.Config(redacted)" }
+
+// Format redacts every fmt verb because Config holds a DSN.
+func (c Config) Format(state fmt.State, _ rune) { _, _ = io.WriteString(state, c.String()) }
+
+// MarshalJSON redacts Config rather than serialising its DSN.
+func (c Config) MarshalJSON() ([]byte, error) { return json.Marshal(c.String()) }
+
+// LogValue redacts Config in structured logs.
+func (c Config) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 // Store is an issuer- and tenant-isolated Postgres store.
 type Store struct {
