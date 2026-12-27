@@ -1,13 +1,16 @@
 # Agent Runtime — Architecture Overview
 
-- **Date:** 2026-12-15
+- **Date:** 2026-12-15 · **Updated:** 2026-12-27 (verified against main, commit 8556b67)
 - **Design:** [`docs/specs/2026-12-15-agent-runtime-design.md`](../specs/2026-12-15-agent-runtime-design.md)
-- **Interactive map:** [`map.html`](map.html): open it in a browser for the clickable system diagram, a step-by-step run, trust boundaries, thread and sandbox lifecycle, and build status. Keep it in step with the code: it is the first thing new team members should read.
-- **Authorization flow:** [`authz.html`](authz.html): what Kin signs, the tokens the runtime mints per call, how tools get the person's own access, where each check happens, and which attacks stop where.
-- **Contract with Kin:** [`../contracts/kin-skills-v1/README.md`](../contracts/kin-skills-v1/README.md): the agreed interface with our first caller. Where this overview and the diagrams below disagree with it, the contract and the interactive pages are current; the diagrams below predate it (2026-12-15).
+- **Interactive map:** [`map.html`](map.html): open it in a browser for the clickable system diagram, a step-by-step run, trust boundaries, thread and sandbox lifecycle, run modes, and build status. Keep it in step with the code: it is the first thing new team members should read.
+- **Authorization flow:** [`authz.html`](authz.html): what an app signs, the tokens the runtime mints per call, how tools get the person's own access, where each check happens, and which attacks stop where.
+- **Contract with apps:** [`../contracts/app-runtime-v1/README.md`](../contracts/app-runtime-v1/README.md): the agreed interface between the runtime and every app (Kin is the first). Where this overview and the diagrams below disagree with it, the contract and the interactive pages are current; the diagrams below predate it (2026-12-15).
+- **Decisions:** [`../adr/README.md`](../adr/README.md) — ADRs 0001–0010, indexed.
 - **First plan:** [`docs/superpowers/plans/2026-12-15-walking-skeleton.md`](../superpowers/plans/2026-12-15-walking-skeleton.md)
 
 ## 1. System context
+
+The diagram and the boundary table below are the **design view** of [`docs/specs/2026-12-15-agent-runtime-design.md`](../specs/2026-12-15-agent-runtime-design.md), not a photograph of main: the Postgres store, the egress proxy and the control-plane console are planned (roadmap), and today every app is on the other side of one API gateway with client certificates rather than browser OIDC. What runs today is in [`map.html`](map.html)'s "What's built" tab.
 
 ```mermaid
 flowchart LR
@@ -84,67 +87,112 @@ flowchart LR
 
 ## 2. Monorepo layout
 
-One Go module, one repo. The web apps live in the same repo so the API contract (`proto/`) and its generated clients change in one commit.
+One Go module, one repo (the web apps will live in the same repo, so the API contract (`proto/`) and its generated clients change in one commit; the `web/` workspace is a later stage).
 
 ```
 agent-runtime/
 ├── mise.toml              # every tool version + every task (single source)
-├── go.mod                 # github.com/laenenai/agent-runtime (single module)
-├── .golangci.yml          # shared laenen-ai config, unmodified
+├── go.mod                 # github.com/laenenai/agent-runtime (module); sdk/go is its own module
+├── .golangci.yml           # shared laenen-ai config, unmodified
 ├── CONVENTIONS.md         # copied from the sibling repos
 ├── AGENTS.md              # worker contract (opencode reads this)
-├── opencode.json          # worker model: litellm/deepseek-ai/DeepSeek-V4.1-Flash
-├── buf.yaml  buf.gen.yaml # Connect / protobuf generation
-├── sqlc.yaml              # added in the first stage that needs Postgres
+├── opencode.json           # worker model: litellm/deepseek-ai/DeepSeek-V4.1-Flash
+├── buf.yaml  buf.gen.yaml  # Connect / protobuf generation
+│                          # (+ buf.gen.app-go/sdk-go/sdk-python.yaml: app + SDK targets)
 │
 ├── proto/laenenai/agentruntime/v1/   # public + control-plane API (Connect)
-├── gen/go/                           # generated Go (committed)
-├── gen/ts/                           # generated TS clients for web/ (committed)
+├── proto/laenenai/tools/  proto/mcp/ # tool and MCP protos
+│                          # (the app-runtime-v1 callback protos live in docs/contracts/app-runtime-v1/)
+├── gen/go/  gen/openapi/   # generated Go + the OpenAPI document (committed)
 │
-├── cmd/                   # one directory per binary
-│   ├── apigw/  runtime/  bridge/  sandboxd/  envd/
-├── internal/              # all Go packages (nothing importable from outside yet)
-│   ├── agent/  tools/  skills/  llm/  events/  natsx/  restatex/  apigw/
+├── cmd/                   # one directory per binary (13 today — see the Pieces table in README.md)
+│   ├── agent-runtime/  runtime/  apigw/  bridge/  sandboxd/  sandboxd-lab/  envd/
+│   ├── artctl/  gatewayctl/  toolsd/  skillbundle/  devissuer/  apphost/
+├── internal/              # runtime packages, nothing importable from outside
+│   ├── agent/  tools/  skills/  llm/  events/  natsx/  restatex/  apigw/  tenancy/
+│   ├── appauth/  callerauth/  controls/  runrecord/  runsignals/  heldstate/  runkeys/
+│   ├── keyring/  seal/  modelkeys/  telemetry/  components/  serve/  settings/
 │   ├── sandbox/{proto,envd,node,node/nodetest,session,bridge}/
-│   ├── store/             # sqlc-generated code + repositories (later stage)
-│   └── testenv/
-├── db/
-│   ├── migrations/        # applied with laenenai/pgmigrate (later stage)
-│   └── queries/           # sqlc inputs
+│   └── testenv/  appfake/  toolgw/
+├── apphost/               # apphost's public packages (no internal/ imports — ADR 0010)
+├── sdk/                   # public SDKs: sdk/go, sdk/python, sdk/rust (ADR 0003)
 │
-├── web/                   # pnpm workspace (later stage)
-│   ├── app/               # end-user app
-│   ├── console/           # control-plane console
-│   └── ui/                # shared components + design tokens
-│
-├── images/                # sandbox rootfs (the only Python in the repo)
+├── images/                # sandbox rootfs: base and docs (the only Python in the repo)
 ├── skills/examples/       # example agentskills.io skills
 ├── deploy/
-│   ├── dev/compose.yaml   # Restate, NATS, SearXNG, agentgateway (+ Postgres/pgvector, OpenBao later)
+│   ├── dev/compose.yaml   # Restate, NATS, OpenBao, SeaweedFS, SearXNG, agentgateway, OpenObserve…
+│   ├── k8s/sandboxd/      # the PN55 lab product manifests
 │   ├── lima/fc.yaml       # Firecracker on macOS
-│   └── nixos/             # production hosts (later stage)
+│   ├── openbao/*.hcl      # the runtime and toolgw OpenBao policies
+│   ├── observe/dashboards # OpenObserve dashboards as files
+│   └── release/           # release targets and SBOMs
 ├── spikes/                # throwaway experiments with a written decision
 ├── scripts/
 └── docs/
-    ├── specs/  architecture/  adr/  spikes/
+    ├── specs/  architecture/  adr/  api/  contracts/  runbooks/  operations/
     └── superpowers/plans/
 ```
+
+Planned but not present yet: `db/` with sqlc migrations (first needed by apphost's Postgres store, plan 2026-12-26-apphost-r1 Task 3) and the `web/` pnpm workspace (later stage). The runtime itself today keeps state in Restate and NATS only.
 
 ### Where each tool fits
 
 | Tool | Used for | From which stage |
 |---|---|---|
 | **mise** | Every tool version (Go, buf, sqlc, golangci-lint, gofumpt, node, pnpm, nats CLI, restate CLI); every task; the merge gate `mise run check` | 1 |
-| **connect-go + buf** | The public API (`ThreadService`, `RunService`) and later the control-plane API. Server streaming (`WatchRun`) works over HTTP/1.1, so browsers use it through connect-es. | 1 |
-| **Postgres + sqlc** | Conversation history, skill registry, tool and model registry, tenants, approvals, usage. Migrations through `laenenai/pgmigrate`. Tests use testcontainers with `pgvector/pgvector:pg18`. | 2+ (first: skill registry / policy data) |
-| **laenenai/audit** | The append-only, hash-chained audit store (spec §18) | 2+ |
-| **internal/keyring + internal/seal** | Envelope encryption with OpenBao Transit, for stored secrets and sensitive conversation data | 3+ |
+| **connect-go + buf** | The public API (`ThreadService`, `RunService`, the operator's `SwitchService`) and the app's callback protos. Server streaming (`WatchRun`) works over HTTP/1.1, so browsers use it through connect-es. | 1 |
+| **Postgres + sqlc** | apphost's registry, keyed by issuer everywhere (ADR 0010); migrations with goose, queries with sqlc. The runtime itself keeps state in Restate and NATS. | apphost R1 Task 3 (planned) |
+| **laenenai/audit** | The append-only, hash-chained audit store (spec §18). Today audit events are JetStream `AUDIT_EVENTS`, no content; the long-term store is planned. | planned |
+| **internal/keyring + internal/seal** | Envelope encryption with OpenBao Transit, for stored secrets and sensitive conversation data | built |
 
 ### Authorization: not `laenenai/iam`
 
-Decided 2026-12-15: agent-runtime does **not** use `laenenai/iam` or Cedar. **Your app issues a signed run token** (tenant, space, user, roles, approved skills); **the runtime mints a narrower token per tool call**; agentgateway checks each tool token's scope with CEL. See design §17a and [`authz.html`](authz.html).
+Decided 2026-12-15: agent-runtime does **not** use `laenenai/iam` or Cedar. The app signs what it sends — thread settings, a message token per message, approvals, controls, watch tokens — and **the runtime mints a narrower token per call**: a call token for each call back to the app, a tool token plus context token for each tool call, checked by agentgateway with CEL (being replaced by our own toolgw, [ADR 0002](../adr/0002-own-tool-gateway.md)). See design §17a and [`authz.html`](authz.html). The first design's run token (tenant, space, user, roles) survives only on the legacy v1 calls, and R3 Task 12 removes it.
 
-## 3. How the build is coordinated
+## 3. Run modes
+
+Every server binary decides how cautious to be from one variable at start-up: `RUNTIME_ENV` — empty, `dev` and `development` mean development, `production` means production, and any other value is a **start-up error, not a silent fall back** (`cmd/runtime`, `cmd/apigw`, `cmd/artctl`; `cmd/bridge` accepts `production`, `development` or empty). A typo must not quietly disable the production checks. What production refuses or changes, per binary:
+
+| Binary | Production refuses or changes |
+|---|---|
+| `cmd/runtime` | Refuses to start without the shared skill store's own NATS credentials (`SKILL_STORE_NATS_CREDS`; a user and password are refused), without a key manager, and without its caller key and registry. A skill store connection that can see the run-events stream is refused: it must be in the SKILLS account. |
+| `cmd/apigw` | Refuses to start without `OPERATORS_FILE` in which every operator pins a client certificate; without the TLS listener (`APIGW_TLS_CERT_FILE`, `APIGW_TLS_KEY_FILE`, `APIGW_CLIENT_CA_FILE`); without `TOOL_SIGNING_KEY_FILE` (the app-protocol signing key); without the gateway's caller key (`CALLER_SIGNING_KEY_FILE` or `CALLER_SIGNING_KEY_BAO`). The development loopback operator rule (below) is closed. |
+| `cmd/bridge` | Refuses to start without the bridge caller key (`CALLER_SIGNING_KEY_BAO`, or a key file). A development bridge without one runs unsigned, and the runtime refuses every result it delivers. |
+| `cmd/artctl` | `issuers apply` shows a diff and requires `--confirm` for any removal; operator commands present the pinned certificate (`ARTCTL_CLIENT_CERT`, `ARTCTL_CLIENT_CERT_KEY`). |
+| `internal/telemetry` (every binary) | Refuses a plain-`http` `OTEL_EXPORTER_OTLP_ENDPOINT` that is not loopback; trace sampling defaults to 1.0 in development and 0.1 in production. |
+| `internal/components/toolgw` | The toolgw serve component's own Production flag marks its OpenBao configuration production too, so static-token auth triggers the S-14 warning even when `RUNTIME_ENV` does not say production. |
+
+**OpenBao.** `internal/baoauth` (every OpenBao client) reads `OPENBAO_AUTH`: `token` or `kubernetes`, anything else is a start-up error. Static-token auth works everywhere, but in production it logs one warning naming security finding S-14; Kubernetes auth is the preferred configuration. `OPENBAO_CACERT`, when set, is the **only** trusted root for OpenBao TLS (system roots are not added). Mount names are configurable, so one OpenBao can serve several deployments: `OPENBAO_TRANSIT_MOUNT`, `OPENBAO_MODEL_KEYS_MOUNT`, `OPENBAO_RUNTIME_MOUNT`, `OPENBAO_TOOLGW_MOUNT`; for Kubernetes auth also `OPENBAO_K8S_MOUNT`, `OPENBAO_K8S_ROLE` and `OPENBAO_K8S_JWT_FILE`. Which identity reads what: the runtime's role wraps tenant keys in transit and reads per-app model keys and the tenancy tag, toolgw's role reads its provider secrets, and no app policy reaches either (`deploy/openbao/*.hcl`, [OpenBao runbook](../runbooks/openbao.md)).
+
+**Development-only authentication.**
+
+- `DEV_AUTH` (gateway) widens one rule only: the local dev issuer's `APP_JWKS_URL` may be plain `http`. It never turns a token check off; a gateway without a verifier refuses every call.
+- The dev loopback operator rule: on a non-production gateway, a loopback caller presenting no certificate is the one unpinned operator (`deploy/dev/operators.yaml`), so `artctl control` on the same machine needs zero setup. Production closes the rule; the runbook is [operator access](../runbooks/operator-access.md).
+- `deploy/dev/issuers.yaml` carries the dev issuer entry (`name: dev`, no certificate pin); a production gateway refuses an entry without a pin.
+
+### Serving components
+
+`agent-runtime serve <all|component…>` runs server components in one process ([ADR 0004](../adr/0004-three-binaries.md)). Today `cmd/agent-runtime` registers three, and all three are **Standalone**: `serve all` never selects them, each runs as its own process with its own settings, and a Standalone component must be named alone:
+
+| Component | What it does |
+|---|---|
+| `restate-ingress-guard` | The default-deny edge in front of the Restate ingress: the only process that may reach the ingress, forwarding exactly the registered public handler routes. Every other process reaches Restate through it. |
+| `restate-query-proxy` | Serves the Restate admin queries; it alone holds the Restate admin URL and credential. |
+| `restate-exporter` | Exports paused-invocation metrics for telemetry; it knows only the restate-query-proxy's URL. |
+
+The toolgw component (`internal/components/toolgw`, the MCP tool gateway of [ADR 0002](../adr/0002-own-tool-gateway.md)) exists but is **not yet registered** in `cmd/agent-runtime`, and the dev stack does not start it either.
+
+`cmd/apphost` is the app-side binary of [ADR 0010](../adr/0010-apphost-app-side-binary.md): it hosts apps without their own backend (per-issuer skill registry plus the `SkillDelivery` server, R1) and never holds or proxies Kin credentials. R1 is lab and development only: `apphost serve` refuses to start without `--dev-lab` (or `APPHOST_DEV_LAB=true`), and `--production` is refused until R3.
+
+### Where the runtime runs
+
+| Place | What |
+|---|---|
+| Local development | `mise run dev`: the compose stack in [`deploy/dev/compose.yaml`](../../deploy/dev/compose.yaml) — Restate 1.8.1, NATS 2.12.1, OpenBao, SeaweedFS, SearXNG, the notes MCP server, toolsd, agentgateway with gatewayctl, OpenObserve — plus the Go processes (the guard, proxy and exporter through `agent-runtime serve`). |
+| PN55 sandboxd lab | The unchanged Firecracker backend on the single-node KVM lab, synthetic content only: `deploy/k8s/sandboxd/`, the `scripts/lab-*.sh` scripts and the `cmd/sandboxd-lab` driver ([runbook](../runbooks/sandboxd-lab.md)). |
+| Production (planned) | The 12 sandbox nodes on Talos, run declaratively with OpenTofu ([infra design](../specs/2026-12-17-infra-design.md)). Nothing production runs yet. |
+
+## 4. How the build is coordinated
 
 ```mermaid
 flowchart TB
