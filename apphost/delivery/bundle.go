@@ -96,7 +96,7 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 					timeout = bundleWriteTimeout
 				}
 				deadlineErr := http.NewResponseController(w).SetWriteDeadline(s.now().Add(timeout))
-				if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+				if deadlineErr != nil {
 					vhost.WriteJSONError(w, http.StatusInternalServerError, "internal")
 					return
 				}

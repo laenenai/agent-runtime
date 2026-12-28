@@ -153,6 +153,12 @@ func (e *bundleEnvironment) token(t *testing.T, appName string, mutate func(map[
 	return e.runtime.Mint(t, e.app(t, appName), string(ratelimit.ScopeFetch), mutate)
 }
 
+type deadlineResponseRecorder struct {
+	*httptest.ResponseRecorder
+}
+
+func (r *deadlineResponseRecorder) SetWriteDeadline(time.Time) error { return nil }
+
 func (e *bundleEnvironment) request(ctx context.Context, method, appName, path, token string) *httptest.ResponseRecorder {
 	var app config.App
 	for _, candidate := range e.apps {
@@ -167,7 +173,7 @@ func (e *bundleEnvironment) request(ctx context.Context, method, appName, path, 
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	recorder := httptest.NewRecorder()
-	e.router.ServeHTTP(recorder, request)
+	e.router.ServeHTTP(&deadlineResponseRecorder{ResponseRecorder: recorder}, request)
 	return recorder
 }
 
@@ -672,6 +678,8 @@ func newGatedResponseWriter(t *testing.T) *gatedResponseWriter {
 
 func (w *gatedResponseWriter) Header() http.Header { return w.header }
 
+func (w *gatedResponseWriter) SetWriteDeadline(time.Time) error { return nil }
+
 func (w *gatedResponseWriter) WriteHeader(status int) {
 	if w.status == 0 {
 		w.status = status
@@ -721,13 +729,14 @@ func TestBundleSlotHeldUntilBodyWritten(t *testing.T) {
 	waitForSignal(t, entrySpy.entered, "the first blob read")
 
 	secondRecorder := httptest.NewRecorder()
+	secondWriter := &deadlineResponseRecorder{ResponseRecorder: secondRecorder}
 	secondCtx, stopSecond := context.WithTimeout(context.Background(), 3*time.Second)
 	defer stopSecond()
 	secondRequest := httptest.NewRequestWithContext(secondCtx, http.MethodGet, "https://a.apphost.example.eu"+path, nil)
 	secondRequest.Header.Set("Authorization", "Bearer "+token)
 	secondDone := make(chan struct{})
 	go func() {
-		handler.ServeHTTP(secondRecorder, secondRequest)
+		handler.ServeHTTP(secondWriter, secondRequest)
 		close(secondDone)
 	}()
 	waitForSignal(t, registry.called, "the second stop lookup")
