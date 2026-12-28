@@ -345,25 +345,47 @@ func TestGetStatusBounds(t *testing.T) {
 	}
 }
 
-type versionSpy struct {
+// lookupSpy counts every store lookup keyed by a skill name, so a test can
+// prove an invisible ref reaches none of them: not GetVersion, and not
+// StopsFor either (a stop lookup before the visibility check would reveal
+// whether an invisible name exists through its timing or errors).
+type lookupSpy struct {
 	store.Store
-	calls int
+	getVersionCalls int
+	stopsForCalls   int
 }
 
-func (s *versionSpy) GetVersion(ctx context.Context, iss domain.Issuer, tenant domain.Tenant, name domain.QualifiedName, hash domain.SkillHash) (domain.Version, error) {
-	s.calls++
+func (s *lookupSpy) GetVersion(ctx context.Context, iss domain.Issuer, tenant domain.Tenant, name domain.QualifiedName, hash domain.SkillHash) (domain.Version, error) {
+	s.getVersionCalls++
 	return s.Store.GetVersion(ctx, iss, tenant, name, hash)
 }
 
+func (s *lookupSpy) StopsFor(ctx context.Context, iss domain.Issuer, tenant domain.Tenant, name domain.QualifiedName) ([]domain.Stop, error) {
+	s.stopsForCalls++
+	return s.Store.StopsFor(ctx, iss, tenant, name)
+}
+
 func TestNotVisibleNeverLooksUp(t *testing.T) {
-	spy := &versionSpy{Store: memstore.New()}
+	spy := &lookupSpy{Store: memstore.New()}
 	f := newFixtureWithStore(t, spy)
-	_, err := status(t, f, validRunState(), &skillsv1.SkillRef{Name: "space/" + otherSpace + "/x", Hash: string(skillHash("invisible", "v1"))})
+	// One invisible ref that exists, is approved and is stopped, so a
+	// lookup moved before the visibility check has something to find, and
+	// one invisible ref that is absent.
+	present := putVersion(t, f.store, "space/"+otherSpace+"/x", "v1", domain.VersionApproved, admittingPolicy())
+	stopSkill(t, f.store, "space/"+otherSpace+"/x")
+	spy.getVersionCalls, spy.stopsForCalls = 0, 0
+	response, err := status(t, f, validRunState(),
+		ref(present),
+		&skillsv1.SkillRef{Name: "space/" + otherSpace + "/absent", Hash: string(skillHash("invisible", "v1"))},
+	)
 	if err != nil {
 		t.Fatalf("GetStatus: %v", err)
 	}
-	if spy.calls != 0 {
-		t.Fatalf("GetVersion calls = %d; want zero for invisible refs", spy.calls)
+	if len(response.Skills) != 0 {
+		t.Fatalf("invisible refs returned %v; want omission", response.Skills)
+	}
+	if spy.getVersionCalls != 0 || spy.stopsForCalls != 0 {
+		t.Fatalf("GetVersion calls = %d, StopsFor calls = %d; want zero of each for invisible refs", spy.getVersionCalls, spy.stopsForCalls)
 	}
 }
 
