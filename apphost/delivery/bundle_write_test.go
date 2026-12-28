@@ -1,0 +1,205 @@
+package delivery_test
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/laenenai/agent-runtime/apphost/apphosttest"
+	"github.com/laenenai/agent-runtime/apphost/blob"
+	"github.com/laenenai/agent-runtime/apphost/blob/memblob"
+	"github.com/laenenai/agent-runtime/apphost/config"
+	"github.com/laenenai/agent-runtime/apphost/delivery"
+	"github.com/laenenai/agent-runtime/apphost/domain"
+	"github.com/laenenai/agent-runtime/apphost/ratelimit"
+	"github.com/laenenai/agent-runtime/apphost/store/memstore"
+	"github.com/laenenai/agent-runtime/apphost/vhost"
+)
+
+type bodyWriteSignalWriter struct {
+	http.ResponseWriter
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (w *bodyWriteSignalWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *bodyWriteSignalWriter) Write(data []byte) (int, error) {
+	w.once.Do(func() { w.entered <- struct{}{} })
+	return w.ResponseWriter.Write(data)
+}
+
+func largeTestBundle(t *testing.T) []byte {
+	t.Helper()
+	manifest, err := os.ReadFile(filepath.Join(bundleFixturesDir, "01-minimal", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	padding := make([]byte, 16*1024*1024)
+	if _, err := rand.Read(padding); err != nil {
+		t.Fatalf("generate incompressible test padding: %v", err)
+	}
+	var output bytes.Buffer
+	compressed := gzip.NewWriter(&output)
+	archive := tar.NewWriter(compressed)
+	writeEntry := func(name string, typeflag byte, data []byte) {
+		t.Helper()
+		header := &tar.Header{Name: name, Typeflag: typeflag, Mode: 0o644, Size: int64(len(data))}
+		if typeflag == tar.TypeDir {
+			header.Mode = 0o755
+			header.Size = 0
+		}
+		if err := archive.WriteHeader(header); err != nil {
+			t.Fatalf("write large bundle header: %v", err)
+		}
+		if len(data) != 0 {
+			if _, err := archive.Write(data); err != nil {
+				t.Fatalf("write large bundle entry: %v", err)
+			}
+		}
+	}
+	writeEntry("./", tar.TypeDir, nil)
+	writeEntry("./SKILL.md", tar.TypeReg, manifest)
+	writeEntry("./assets/", tar.TypeDir, nil)
+	writeEntry("./assets/padding.bin", tar.TypeReg, padding)
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := compressed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data := output.Bytes()
+	if len(data) < 16*1024*1024 || len(data) > blob.MaxBundleBytes {
+		t.Fatalf("large valid bundle size = %d; want between 16 MiB and MaxBundleBytes", len(data))
+	}
+	return data
+}
+
+func newDeadlineTestHandler(t *testing.T, registry *memstore.Store, objects blob.Store) (http.Handler, *apphosttest.Runtime, config.App) {
+	t.Helper()
+	runtime := apphosttest.NewRuntime(t, "agent-runtime:write-deadline")
+	app := bundleTestApp(t, "appa", testIssuer, "appa-skills", runtime)
+	limiter := ratelimit.New(ratelimit.Defaults, time.Now)
+	service := delivery.NewService(delivery.Deps{
+		Store: registry, Limiter: limiter, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: time.Now,
+	})
+	delivery.SetBundleWriteTimeoutForTest(service, 200*time.Millisecond)
+	var handler http.Handler
+	_, err := vhost.NewRouter([]config.App{app}, vhost.Deps{
+		Store: registry, Blobs: objects, Limiter: limiter, Now: time.Now, JWKSClient: runtime.HTTPClient(),
+	}, service.RPCHandler, func(host *vhost.Host) http.Handler {
+		handler = service.BundleHandler(host, objects, 1)
+		return handler
+	})
+	if err != nil || handler == nil {
+		t.Fatalf("build deadline test handler: %v", err)
+	}
+	return handler, runtime, app
+}
+
+func TestBundleSlowReaderReleasesSlotAtDeadline(t *testing.T) {
+	registry := memstore.New()
+	objects := memblob.New()
+	handler, runtime, app := newDeadlineTestHandler(t, registry, objects)
+	data := largeTestBundle(t)
+	fixture := &bundleEnvironment{store: registry, blobs: objects}
+	version := fixture.addVersion(t, testIssuer, testTenant, "org/slow-reader", domain.VersionApproved, data)
+	path := bundlePath(version.Name, version.Hash)
+	token := runtime.Mint(t, app, string(ratelimit.ScopeFetch), nil)
+	firstWrite := make(chan struct{}, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		handler.ServeHTTP(&bodyWriteSignalWriter{ResponseWriter: w, entered: firstWrite}, request)
+	}))
+	var slowConnection net.Conn
+	t.Cleanup(func() {
+		if slowConnection != nil {
+			_ = slowConnection.Close()
+		}
+		server.CloseClientConnections()
+		server.Close()
+	})
+
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), time.Second)
+	defer cancelDial()
+	slowConnection, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("connect slow reader: %v", err)
+	}
+	if tcp, ok := slowConnection.(*net.TCPConn); ok {
+		if err := tcp.SetReadBuffer(1024); err != nil {
+			t.Fatalf("shrink slow reader receive buffer: %v", err)
+		}
+	}
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, server.URL+path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	if err := request.Write(slowConnection); err != nil {
+		t.Fatalf("write slow-reader request: %v", err)
+	}
+	waitForSignal(t, firstWrite, "the real listener's first body write")
+
+	type clientResult struct {
+		status int
+		body   []byte
+		err    error
+	}
+	result := make(chan clientResult, 1)
+	secondCtx, stopSecond := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopSecond()
+	go func() {
+		request, err := http.NewRequestWithContext(secondCtx, http.MethodGet, server.URL+path, nil)
+		if err != nil {
+			result <- clientResult{err: err}
+			return
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		response, err := server.Client().Do(request)
+		if err != nil {
+			result <- clientResult{err: err}
+			return
+		}
+		body, readErr := io.ReadAll(response.Body)
+		closeErr := response.Body.Close()
+		if readErr != nil {
+			err = readErr
+		} else if closeErr != nil {
+			err = closeErr
+		}
+		result <- clientResult{status: response.StatusCode, body: body, err: err}
+	}()
+	select {
+	case second := <-result:
+		if second.err != nil || second.status != http.StatusOK || !bytes.Equal(second.body, data) {
+			t.Fatalf("second response = status %d, body matches = %v, err = %v; want 200 and verified bytes", second.status, bytes.Equal(second.body, data), second.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second client was not served after the slow reader's write deadline")
+	}
+
+	audits, err := registry.DeliveryAudits(context.Background(), testIssuer)
+	if err != nil || len(audits) != 2 {
+		t.Fatalf("delivery audits = %+v, %v; want slow-reader write_failed followed by second ok", audits, err)
+	}
+	if audits[0].Outcome != "write_failed" || audits[1].Outcome != "ok" {
+		t.Fatalf("audit outcomes = %q, %q; want write_failed, ok", audits[0].Outcome, audits[1].Outcome)
+	}
+	failed := audits[0]
+	if failed.Tenant != "" || failed.Deployment != "" || failed.Sub != "" || failed.Thread != "" ||
+		failed.MJTI != "" || failed.JTI != "" || failed.Scope != "" || failed.SkillName != "" || failed.SkillHash != "" {
+		t.Fatalf("write_failed audit contains a claim, name or hash: %+v", failed)
+	}
+}

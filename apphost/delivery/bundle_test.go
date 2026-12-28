@@ -58,6 +58,8 @@ type bundleEnvironment struct {
 	objects *memblob.Store
 	limiter *ratelimit.Limiter
 	router  *vhost.Router
+	// handlers makes it possible to exercise a direct ResponseWriter without routing.
+	handlers map[string]http.Handler
 }
 
 func newBundleEnvironment(t *testing.T, options bundleOptions) *bundleEnvironment {
@@ -98,18 +100,21 @@ func newBundleEnvironment(t *testing.T, options bundleOptions) *bundleEnvironmen
 		maxConcurrent = 4
 	}
 	service := delivery.NewService(delivery.Deps{Store: registryStore, Limiter: limiter, Logger: logger, Now: now})
+	handlers := make(map[string]http.Handler, len(apps))
 	router, err := vhost.NewRouter(apps, vhost.Deps{
 		Store: registryStore, Blobs: objects, Limiter: limiter, Logger: logger, Now: now,
 		JWKSClient: runtime.HTTPClient(),
 	}, service.RPCHandler, func(host *vhost.Host) http.Handler {
-		return service.BundleHandler(host, objects, maxConcurrent)
+		handler := service.BundleHandler(host, objects, maxConcurrent)
+		handlers[host.App.Name] = handler
+		return handler
 	})
 	if err != nil {
 		t.Fatalf("NewRouter: %v", err)
 	}
 	return &bundleEnvironment{
 		runtime: runtime, rogue: rogue, apps: apps, store: registryStore, blobs: objects,
-		objects: memoryObjects, limiter: limiter, router: router,
+		objects: memoryObjects, limiter: limiter, router: router, handlers: handlers,
 	}
 }
 
@@ -630,6 +635,123 @@ func TestBundleConcurrencyCap(t *testing.T) {
 	gate.releaseAll()
 	requireBundleOK(t, awaitBundle(t, first))
 	requireBundleOK(t, awaitBundle(t, second))
+}
+
+type blobEntrySpy struct {
+	inner   blob.Store
+	entered chan struct{}
+}
+
+func (s *blobEntrySpy) Put(ctx context.Context, key blob.Key, data []byte) error {
+	return s.inner.Put(ctx, key, data)
+}
+
+func (s *blobEntrySpy) Ping(ctx context.Context) error { return s.inner.Ping(ctx) }
+
+func (s *blobEntrySpy) Get(ctx context.Context, key blob.Key) ([]byte, error) {
+	s.entered <- struct{}{}
+	return s.inner.Get(ctx, key)
+}
+
+type gatedResponseWriter struct {
+	header      http.Header
+	status      int
+	body        bytes.Buffer
+	entered     chan struct{}
+	release     chan struct{}
+	enteredOnce sync.Once
+	releaseOnce sync.Once
+}
+
+func newGatedResponseWriter(t *testing.T) *gatedResponseWriter {
+	t.Helper()
+	writer := &gatedResponseWriter{header: http.Header{}, entered: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(writer.releaseWrite)
+	return writer
+}
+
+func (w *gatedResponseWriter) Header() http.Header { return w.header }
+
+func (w *gatedResponseWriter) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *gatedResponseWriter) Write(data []byte) (int, error) {
+	w.enteredOnce.Do(func() { close(w.entered) })
+	<-w.release
+	return w.body.Write(data)
+}
+
+func (w *gatedResponseWriter) releaseWrite() { w.releaseOnce.Do(func() { close(w.release) }) }
+
+func waitForSignal(t *testing.T, signal <-chan struct{}, description string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", description)
+	}
+}
+
+func TestBundleSlotHeldUntilBodyWritten(t *testing.T) {
+	registry := &stopNotifier{Store: memstore.New(), called: make(chan struct{}, 4)}
+	objects := memblob.New()
+	entrySpy := &blobEntrySpy{inner: objects, entered: make(chan struct{}, 4)}
+	environment := newBundleEnvironment(t, bundleOptions{store: registry, blobs: entrySpy, maxConcurrent: 1})
+	data := contractBundle(t, "01-minimal")
+	version := environment.addVersion(t, testIssuer, testTenant, "org/slow-client", domain.VersionApproved, data)
+	token := environment.token(t, "appa", nil)
+	path := bundlePath(version.Name, version.Hash)
+	handler := environment.handlers["appa"]
+	writer := newGatedResponseWriter(t)
+
+	firstCtx, stopFirst := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stopFirst()
+	firstRequest := httptest.NewRequestWithContext(firstCtx, http.MethodGet, "https://a.apphost.example.eu"+path, nil)
+	firstRequest.Header.Set("Authorization", "Bearer "+token)
+	firstDone := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(writer, firstRequest)
+		close(firstDone)
+	}()
+	waitForSignal(t, writer.entered, "the first response body write")
+	waitForSignal(t, registry.called, "the first stop lookup")
+	waitForSignal(t, entrySpy.entered, "the first blob read")
+
+	secondRecorder := httptest.NewRecorder()
+	secondCtx, stopSecond := context.WithTimeout(context.Background(), 3*time.Second)
+	defer stopSecond()
+	secondRequest := httptest.NewRequestWithContext(secondCtx, http.MethodGet, "https://a.apphost.example.eu"+path, nil)
+	secondRequest.Header.Set("Authorization", "Bearer "+token)
+	secondDone := make(chan struct{})
+	go func() {
+		handler.ServeHTTP(secondRecorder, secondRequest)
+		close(secondDone)
+	}()
+	waitForSignal(t, registry.called, "the second stop lookup")
+	select {
+	case <-entrySpy.entered:
+		t.Fatal("a request entered the blob store before the first body write returned")
+	case <-secondDone:
+		t.Fatal("the second request finished before the first body write returned")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := objects.Gets(); got != 1 {
+		t.Fatalf("blob Gets while first Write blocks = %d; want only the first request's read", got)
+	}
+
+	writer.releaseWrite()
+	waitForSignal(t, firstDone, "the first handler return")
+	if writer.status != http.StatusOK || !bytes.Equal(writer.body.Bytes(), data) {
+		t.Fatalf("first response = status %d, body matches = %v; want 200 and the verified bytes", writer.status, bytes.Equal(writer.body.Bytes(), data))
+	}
+	waitForSignal(t, secondDone, "the second handler return")
+	requireBundleOK(t, secondRecorder)
+	if !bytes.Equal(secondRecorder.Body.Bytes(), data) || objects.Gets() != 2 {
+		t.Fatalf("second response body matches = %v, blob Gets = %d; want verified bytes and two reads", bytes.Equal(secondRecorder.Body.Bytes(), data), objects.Gets())
+	}
 }
 
 func TestBundleCancelWhileWaitingReleasesSlot(t *testing.T) {
