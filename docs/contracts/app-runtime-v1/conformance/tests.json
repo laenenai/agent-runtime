@@ -2990,7 +2990,7 @@
     },
     {
       "id": "ISS-1",
-      "section": "8",
+      "section": "16",
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
@@ -2998,7 +2998,7 @@
     },
     {
       "id": "ISS-2",
-      "section": "8",
+      "section": "16",
       "side": "runtime",
       "phase": "R3",
       "status": "stub",
