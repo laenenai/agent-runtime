@@ -164,10 +164,13 @@ func readPublishBundle(w http.ResponseWriter, reader *multipart.Reader) ([]byte,
 		return nil, false
 	}
 	data, err := io.ReadAll(io.LimitReader(part, blob.MaxBundleBytes+1))
-	if err != nil || len(data) > blob.MaxBundleBytes {
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "bundle")
 		return nil, false
 	}
+	// An oversized archive goes through skillhash so the contract's precise
+	// compressed_too_large refusal is preserved instead of being flattened into
+	// a generic multipart size error. The byte slice holds only the cap plus one.
 	if _, err := reader.NextPart(); !errors.Is(err, io.EOF) {
 		writeError(w, http.StatusBadRequest, "invalid_argument", "body")
 		return nil, false

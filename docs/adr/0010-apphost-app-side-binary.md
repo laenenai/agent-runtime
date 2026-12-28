@@ -71,6 +71,10 @@ The draft Architecture and API v1 decided one component per process and one bina
 11. **Logging.** Bundle names, publisher keys, search queries, tokens, URLs and user content are content: they are never logged, never put in errors and never put in telemetry attributes.
 12. **Who builds.** The hdm lead's workers build R1 and R3 on a branch in this repository. The agent-runtime lead reviews them and gates the merge with a fresh-reviewer pass, mutation checks and `mise run check`.
 
+## R1 operations
+
+- Configure SeaweedFS with `--s3-endpoint`, `--s3-bucket`, `--s3-region` and `--s3-credentials-file`. The bucket policy for those credentials must grant `s3:ListBucket` in addition to object reads and writes: without it, S3 answers `StatObject` for a missing key with 403, which `s3blob` reports as `ErrUnavailable`, so every first publish fails.
+
 ## Alternatives considered
 
 - **A `serve apphost` component in the runtime binary.** Rejected: it would join the app side and the runtime side of the trust boundary in one process (see 1).
