@@ -177,3 +177,69 @@ func TestConfigValidate(t *testing.T) {
 		})
 	}
 }
+
+// bindBooleans binds a lab configuration with the two boolean settings
+// controlled by the caller: both start unset, the required files are set.
+func bindBooleans(t *testing.T, env map[string]string, args []string) (*config.Settings, error) {
+	t.Helper()
+	unsetEnv(t, "APPHOST_PRODUCTION")
+	unsetEnv(t, "APPHOST_ALLOW_SELF_APPROVE")
+	t.Setenv("APPHOST_APPS_FILE", "apps.yaml")
+	t.Setenv("APPHOST_ADMINS_FILE", "admins.yaml")
+	for key, value := range env {
+		t.Setenv(key, value)
+	}
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	settings := config.Bind(fs)
+	return settings, fs.Parse(args)
+}
+
+// A boolean setting given a value that is not a boolean stops start-up; it
+// never silently becomes true. Unset or empty self-approval means false, the
+// safe side. (Q15 ruling: strconv.ParseBool spellings stay accepted.)
+func TestAllowSelfApproveRejectsNonBoolean(t *testing.T) {
+	for _, key := range []string{"APPHOST_ALLOW_SELF_APPROVE", "APPHOST_PRODUCTION"} {
+		for _, value := range []string{"yes", "on", "maybe"} {
+			t.Run(key+"="+value, func(t *testing.T) {
+				settings, err := bindBooleans(t, map[string]string{key: value}, nil)
+				if err != nil {
+					t.Fatalf("parse: %v", err)
+				}
+				if err := settings.Validate(); !errors.Is(err, config.ErrInvalidConfig) {
+					t.Errorf("Validate() error = %v, want ErrInvalidConfig", err)
+				}
+				if settings.AllowSelfApprove || settings.Production {
+					t.Errorf("%s=%q became true", key, value)
+				}
+			})
+		}
+	}
+
+	t.Run("flag --allow-self-approve=yes", func(t *testing.T) {
+		settings, err := bindBooleans(t, nil, []string{"--allow-self-approve=yes"})
+		if err == nil {
+			t.Error("--allow-self-approve=yes parsed; start-up must fail")
+		}
+		if settings.AllowSelfApprove {
+			t.Error("--allow-self-approve=yes became true")
+		}
+	})
+
+	for name, env := range map[string]map[string]string{
+		"unset": nil,
+		"empty": {"APPHOST_ALLOW_SELF_APPROVE": ""},
+	} {
+		t.Run(name+" is false", func(t *testing.T) {
+			settings, err := bindBooleans(t, env, nil)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if err := settings.Validate(); err != nil {
+				t.Errorf("Validate() error = %v, want nil", err)
+			}
+			if settings.AllowSelfApprove {
+				t.Error("self-approval enabled without being asked for")
+			}
+		})
+	}
+}

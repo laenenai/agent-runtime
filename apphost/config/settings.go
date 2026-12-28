@@ -99,7 +99,7 @@ func Bind(flags *pflag.FlagSet) *Settings {
 	flags.BoolVar(&settings.Production, "production", settings.Production, "enable production validation")
 
 	settings.AllowSelfApprove = false
-	if raw, ok := os.LookupEnv("APPHOST_ALLOW_SELF_APPROVE"); ok {
+	if raw, ok := os.LookupEnv("APPHOST_ALLOW_SELF_APPROVE"); ok && raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
 			settings.rememberBindError("APPHOST_ALLOW_SELF_APPROVE must be a boolean")
