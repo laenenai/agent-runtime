@@ -149,7 +149,7 @@ func TestAbandonRacesFinish(t *testing.T) {
 				t.Fatal("the tool never started")
 			}
 			cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "thread", ID: w.settings.Thread}, "stop")
-			if _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
+			if _, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
 				t.Fatalf("ApplyStop: %v", err)
 			}
 			open()

@@ -27,11 +27,11 @@ func TestSpaceAndTenantStopsAreSeparateTargets(t *testing.T) {
 	if spaceKey == tenantKey {
 		t.Fatal("space-scoped and tenant-wide stops share a key")
 	}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(10, spaceTarget, decided, 0, "space"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(10, spaceTarget, decided, 0, "space"), now); err != nil || got != Applied {
 		t.Fatalf("space stop = %v, %v", got, err)
 	}
 	// Separate targets have separate seq spaces: seq 1 is not stale here.
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, tenantTarget, decided, 0, "tenant"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, tenantTarget, decided, 0, "tenant"), now); err != nil || got != Applied {
 		t.Fatalf("tenant-wide stop after space seq 10 = %v, %v; want applied", got, err)
 	}
 	spaceRec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "spc_1")
@@ -46,7 +46,7 @@ func TestSpaceStopsPerSpace(t *testing.T) {
 	ctx := recordsContext(t)
 	now := time.Now().UTC()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded", Space: "spc_1"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "space stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "space stop"), now); err != nil || got != Applied {
 		t.Fatalf("ApplyStop = %v, %v", got, err)
 	}
 	base := RunScope{
@@ -70,7 +70,7 @@ func TestSpaceStopNeverMatchesEmptySpace(t *testing.T) {
 	ctx := recordsContext(t)
 	now := time.Now().UTC()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded", Space: "spc_1"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "space stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "space stop"), now); err != nil || got != Applied {
 		t.Fatalf("ApplyStop = %v, %v", got, err)
 	}
 	sc := RunScope{
@@ -100,7 +100,7 @@ func TestSpaceStopThreeThreadKinds(t *testing.T) {
 	now := time.Now().UTC()
 	decided := now.Unix()
 	skill := appauth.ControlTarget{Kind: "skill", Name: "org/guarded", Space: "spc_1"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, skill, decided, 0, "space stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, skill, decided, 0, "space stop"), now); err != nil || got != Applied {
 		t.Fatalf("space stop = %v, %v", got, err)
 	}
 	threads := []struct {
@@ -126,7 +126,7 @@ func TestSpaceStopThreeThreadKinds(t *testing.T) {
 	}
 
 	tenant := appauth.ControlTarget{Kind: "tenant"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, tenant, decided, 0, "tenant stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, tenant, decided, 0, "tenant stop"), now); err != nil || got != Applied {
 		t.Fatalf("tenant stop = %v, %v", got, err)
 	}
 	for i, tc := range threads {
@@ -148,7 +148,7 @@ func TestPinnedVersionStop(t *testing.T) {
 	const hashA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	const hashB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	pinned := appauth.ControlTarget{Kind: "skill", Name: "org/guarded", Hash: hashA}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, pinned, decided, 0, "bad version"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, pinned, decided, 0, "bad version"), now); err != nil || got != Applied {
 		t.Fatalf("pinned stop = %v, %v", got, err)
 	}
 	scope := func(hash string) RunScope {
@@ -165,7 +165,7 @@ func TestPinnedVersionStop(t *testing.T) {
 	}
 	// A stop without a hash stops every version.
 	unpinned := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, unpinned, decided, 0, "all versions"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, unpinned, decided, 0, "all versions"), now); err != nil || got != Applied {
 		t.Fatalf("unpinned stop = %v, %v", got, err)
 	}
 	for _, hash := range []string{hashA, hashB} {
@@ -183,7 +183,7 @@ func TestThreadStopSurvivesSpaceMove(t *testing.T) {
 	now := time.Now().UTC()
 	at := appauth.InternalThreadID(testIssuer, "s1")
 	target := appauth.ControlTarget{Kind: "thread", ID: "s1", Space: "spc_1"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "thread stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "thread stop"), now); err != nil || got != Applied {
 		t.Fatalf("ApplyStop thread with space = %v, %v; want applied", got, err)
 	}
 	sc := RunScope{TK: k, AT: at, Run: "run-1", Space: "spc_2", SpaceKnown: true}
@@ -201,7 +201,7 @@ func TestThreadStopSurvivesClearedSpace(t *testing.T) {
 	now := time.Now().UTC()
 	at := appauth.InternalThreadID(testIssuer, "s1")
 	target := appauth.ControlTarget{Kind: "thread", ID: "s1", Space: "spc_1"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "thread stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "thread stop"), now); err != nil || got != Applied {
 		t.Fatalf("ApplyStop thread with space = %v, %v; want applied", got, err)
 	}
 	sc := RunScope{TK: k, AT: at, Run: "run-1", Space: "", SpaceKnown: true}
@@ -221,10 +221,10 @@ func TestThreadStopResumeSeqOneRecord(t *testing.T) {
 	at := appauth.InternalThreadID(testIssuer, "s1")
 	stopTarget := appauth.ControlTarget{Kind: "thread", ID: "s1", Space: "spc_1"}
 	resumeTarget := appauth.ControlTarget{Kind: "thread", ID: "s1"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(5, stopTarget, decided, 0, "thread stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(5, stopTarget, decided, 0, "thread stop"), now); err != nil || got != Applied {
 		t.Fatalf("stop seq 5 = %v, %v; want applied", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, resumeCmd(6, resumeTarget, decided), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, resumeCmd(6, resumeTarget, decided), now); err != nil || got != Applied {
 		t.Fatalf("resume seq 6 = %v, %v; want applied", got, err)
 	}
 	rec := readStoredRecord(ctx, t, js, k, "thread", at, "", "")
@@ -234,7 +234,7 @@ func TestThreadStopResumeSeqOneRecord(t *testing.T) {
 	// A different-space resume does not create a second record: seq 4 is stale
 	// against the single record's seq 6.
 	otherSpace := appauth.ControlTarget{Kind: "thread", ID: "s1", Space: "spc_2"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(4, otherSpace, decided, 0, "old stop"), now); err != nil || got != Stale {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(4, otherSpace, decided, 0, "old stop"), now); err != nil || got != Stale {
 		t.Fatalf("older stop with another space = %v, %v; want stale", got, err)
 	}
 	kv, err := js.KeyValue(ctx, natsx.KVControls)
@@ -327,7 +327,7 @@ func TestCheckRunListsOnlyTenantKeys(t *testing.T) {
 		t.Fatalf("put other tenant record: %v", err)
 	}
 	target := appauth.ControlTarget{Kind: "tool", Name: "guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "tool stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "tool stop"), now); err != nil || got != Applied {
 		t.Fatalf("ApplyStop = %v, %v; want applied", got, err)
 	}
 	rec := &recordingKV{KeyValue: store.kv}
@@ -362,7 +362,7 @@ func TestUnknownSpaceAccepted(t *testing.T) {
 	ctx := recordsContext(t)
 	now := time.Now().UTC()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded", Space: "spc_unknown"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "unknown space"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "unknown space"), now); err != nil || got != Applied {
 		t.Fatalf("unknown-space stop = %v, %v; want accepted", got, err)
 	}
 	rec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "spc_unknown")

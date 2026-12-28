@@ -158,10 +158,15 @@ const (
 // until when. Reason is caller-supplied text and the only free-form content
 // this record carries.
 type ControlRecord struct {
-	Schema    string      `json:"schema"`
-	Action    string      `json:"action"`
-	Kind      string      `json:"kind"`
+	Schema string `json:"schema"`
+	Action string `json:"action"`
+	Kind   string `json:"kind"`
+	// Name is the target's qualified name for name-kinded targets, or its id
+	// for id-kinded targets. App tenant controls use the command's tenant id;
+	// app thread controls use the issuer-scoped internal thread id.
 	Name      string      `json:"name,omitempty"`
+	Hash      string      `json:"hash,omitempty"`
+	Space     string      `json:"space,omitempty"`
 	TenantKey tenancy.Key `json:"tenant_key,omitzero"`
 	Reason    string      `json:"reason,omitempty"`
 	// By names the operator, or the app issuer as "app:<issuer>" for app controls.

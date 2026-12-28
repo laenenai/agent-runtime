@@ -79,7 +79,7 @@ func TestStopAppliesNextStep(t *testing.T) {
 		modelCalls++
 		if modelCalls == 1 {
 			cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "thread", ID: settings.Thread}, reason)
-			if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+			if _, _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 				t.Errorf("ApplyStop: %v", err)
 			}
 			return toolCall("noop", "{}")
@@ -161,7 +161,7 @@ func TestStopDuringToolStopsNextModel(t *testing.T) {
 		t.Fatalf("the tool never started: %v", ctx.Err())
 	}
 	cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "thread", ID: settings.Thread}, "stop after tool")
-	if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+	if _, _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	close(release)
@@ -198,7 +198,7 @@ func TestStopAtStartRefusesBeforeModelPolicy(t *testing.T) {
 	in.ThreadID = appauth.InternalThreadID(settings.Iss, settings.Thread)
 	tk := tenancy.KeyFor(settings.Iss, settings.Tenant)
 	cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "thread", ID: settings.Thread}, "stop wins")
-	if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+	if _, _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	var modelCalls atomic.Int32
@@ -282,7 +282,7 @@ func TestStopDuringApprovalWaitBlocksTool(t *testing.T) {
 
 			asked := waitApprovalRequest(ctx, t, h.js, in.RunID)
 			cmd := appStopCommand(settings, tc.target(settings), "stop during approval")
-			if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+			if _, _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 				t.Fatalf("ApplyStop: %v", err)
 			}
 			// The approval is granted on its record (Task 16b: the run acts
@@ -393,7 +393,7 @@ func TestAppStopCancelsPendingApproval(t *testing.T) {
 			asked := waitApprovalRequest(ctx, t, js, in.RunID)
 
 			cmd := appStopCommand(settings, tc.target(settings), "stop pending approval")
-			if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+			if _, _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 				t.Fatalf("ApplyStop: %v", err)
 			}
 			var out agent.RunOutput
@@ -486,7 +486,7 @@ func TestToolStopHidesToolRunContinues(t *testing.T) {
 	blocked := &controlTool{name: "blocked_tool"}
 	allowed := &controlTool{name: "allowed_tool"}
 	cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "tool", Name: "blocked_tool"}, "tool incident")
-	if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+	if _, _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	llmSrv, offered := recordingScriptedLiteLLM(t, func(n int32) []string {
@@ -544,7 +544,7 @@ func TestStoppedToolCallRefused(t *testing.T) {
 	const reason = `<script>alert("stop")</script> tool incident`
 	blocked := &controlTool{name: "blocked_tool"}
 	cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "tool", Name: "blocked_tool"}, reason)
-	if _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
+	if _, _, err := store.ApplyStop(ctx, tk, cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	llmSrv := scriptedLiteLLM(t, func(n int32) []string {

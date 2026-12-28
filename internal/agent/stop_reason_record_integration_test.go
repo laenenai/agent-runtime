@@ -68,7 +68,7 @@ func TestAppThreadStopEndsPolicy(t *testing.T) {
 		t.Fatal("the tool never started")
 	}
 	cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "thread", ID: w.settings.Thread}, "stop")
-	if _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
+	if _, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	releaseOnce.Do(func() { close(release) })
@@ -107,7 +107,7 @@ func TestAppToolStopEndsPolicy(t *testing.T) {
 			return nil
 		}
 		cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
-		_, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
+		_, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
 		injectErr <- err
 		return nil
 	}))

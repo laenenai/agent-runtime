@@ -293,35 +293,37 @@ func StopKeyForCommand(tk tenancy.Key, cmd appauth.ControlCommand) (string, erro
 // ApplyStop applies one app stop or resume command with one CAS on the record's
 // KV revision. A lower Seq is Stale; an equal Seq is Repeat. Neither writes a
 // new decision, but either may restore a deleted record's ordering history.
-// Resume updates the record's state to "resumed".
-func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.ControlCommand, now time.Time) (Result, error) {
+// Resume updates the record's state to "resumed". Applied returns the record
+// just written and Repeat returns the governing stored record, including the
+// restored tombstone after deletion; Stale returns a zero Record.
+func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.ControlCommand, now time.Time) (Result, Record, error) {
 	if err := checkTenantKey(tk); err != nil {
-		return "", err
+		return "", Record{}, err
 	}
 	if cmd.Action != "stop" && cmd.Action != "resume" {
-		return "", fmt.Errorf("appcontrols: unsupported action %q", cmd.Action)
+		return "", Record{}, fmt.Errorf("appcontrols: unsupported action %q", cmd.Action)
 	}
 	if cmd.Seq == 0 {
-		return "", errors.New("appcontrols: seq must be positive")
+		return "", Record{}, errors.New("appcontrols: seq must be positive")
 	}
 	if cmd.Decided <= 0 {
-		return "", errors.New("appcontrols: decided is required")
+		return "", Record{}, errors.New("appcontrols: decided is required")
 	}
 	if time.Unix(cmd.Decided, 0).After(now.Add(appauth.Leeway)) {
-		return "", errors.New("appcontrols: decided is in the future")
+		return "", Record{}, errors.New("appcontrols: decided is in the future")
 	}
 	if cmd.DurationSeconds < 0 || cmd.DurationSeconds > maxDuration {
-		return "", errors.New("appcontrols: duration out of range")
+		return "", Record{}, errors.New("appcontrols: duration out of range")
 	}
 	if !utf8.ValidString(cmd.Reason) || utf8.RuneCountInString(cmd.Reason) > maxReasonRunes {
-		return "", errors.New("appcontrols: reason is too long")
+		return "", Record{}, errors.New("appcontrols: reason is too long")
 	}
 	if cmd.Action == "stop" && cmd.Reason == "" {
-		return "", errors.New("appcontrols: stop reason is required")
+		return "", Record{}, errors.New("appcontrols: stop reason is required")
 	}
 	key, err := StopKeyForCommand(tk, cmd)
 	if err != nil {
-		return "", err
+		return "", Record{}, err
 	}
 
 	next := Record{
@@ -350,7 +352,7 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 				if errors.Is(histErr, errReadAgain) {
 					continue
 				}
-				return "", histErr
+				return "", Record{}, histErr
 			}
 			if deleted {
 				if prior.Seq >= cmd.Seq {
@@ -365,7 +367,7 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 					}
 					raw, encErr := json.Marshal(tombstone)
 					if encErr != nil {
-						return "", fmt.Errorf("appcontrols: encode tombstone: %w", encErr)
+						return "", Record{}, fmt.Errorf("appcontrols: encode tombstone: %w", encErr)
 					}
 					if recordHook != nil {
 						recordHook(cmd.Seq)
@@ -374,28 +376,28 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 						if errors.Is(err, jetstream.ErrKeyExists) {
 							continue
 						}
-						return "", fmt.Errorf("appcontrols: restore tombstone: %w", err)
+						return "", Record{}, fmt.Errorf("appcontrols: restore tombstone: %w", err)
 					}
 					if prior.Seq == cmd.Seq {
-						return Repeat, nil
+						return Repeat, tombstone, nil
 					}
-					return Stale, nil
+					return Stale, Record{}, nil
 				}
 				next.Version = prior.Version + 1
 			}
 		case getErr != nil:
-			return "", fmt.Errorf("appcontrols: read record: %w", getErr)
+			return "", Record{}, fmt.Errorf("appcontrols: read record: %w", getErr)
 		default:
 			rev = entry.Revision()
 			cur, decErr := DecodeRecord(entry.Value())
 			if decErr != nil {
-				return "", decErr
+				return "", Record{}, decErr
 			}
 			if cur.Seq == cmd.Seq {
-				return Repeat, nil
+				return Repeat, cur, nil
 			}
 			if cur.Seq > cmd.Seq {
-				return Stale, nil
+				return Stale, Record{}, nil
 			}
 			next.Version = cur.Version + 1
 		}
@@ -404,7 +406,7 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 		}
 		raw, encErr := json.Marshal(next)
 		if encErr != nil {
-			return "", fmt.Errorf("appcontrols: encode record: %w", encErr)
+			return "", Record{}, fmt.Errorf("appcontrols: encode record: %w", encErr)
 		}
 		if found {
 			_, err = s.kv.Update(ctx, key, raw, rev)
@@ -412,13 +414,13 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 			_, err = s.kv.Create(ctx, key, raw)
 		}
 		if err == nil {
-			return Applied, nil
+			return Applied, next, nil
 		}
 		if !errors.Is(err, jetstream.ErrKeyExists) {
-			return "", fmt.Errorf("appcontrols: write record: %w", err)
+			return "", Record{}, fmt.Errorf("appcontrols: write record: %w", err)
 		}
 	}
-	return "", ErrConflict
+	return "", Record{}, ErrConflict
 }
 
 // errReadAgain makes ApplyStop retry when a concurrent write changed a deleted

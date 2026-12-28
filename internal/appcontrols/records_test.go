@@ -83,10 +83,10 @@ func TestApplyStale(t *testing.T) {
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
 	decided := now.Unix()
 
-	if got, err := store.ApplyStop(ctx, k, stopCmd(2, target, decided, 0, "newer"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(2, target, decided, 0, "newer"), now); err != nil || got != Applied {
 		t.Fatalf("ApplyStop seq 2 = %v, %v; want applied", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "older"), now); err != nil || got != Stale {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "older"), now); err != nil || got != Stale {
 		t.Fatalf("ApplyStop stale seq 1 = %v, %v; want stale", got, err)
 	}
 	rec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
@@ -103,11 +103,64 @@ func TestApplySameSeqNewJTI(t *testing.T) {
 	first := stopCmd(3, target, now.Unix(), 0, "one")
 	second := stopCmd(3, target, now.Unix(), 0, "two")
 	second.JTI = "different-jti"
-	if got, err := store.ApplyStop(ctx, k, first, now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, first, now); err != nil || got != Applied {
 		t.Fatalf("first ApplyStop = %v, %v; want applied", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, second, now); err != nil || got != Repeat {
+	if got, _, err := store.ApplyStop(ctx, k, second, now); err != nil || got != Repeat {
 		t.Fatalf("same-seq new-jti ApplyStop = %v, %v; want repeat", got, err)
+	}
+}
+
+// TestApplyStopReturnsGoverningRecord proves the returned record is the stored
+// decision, not the claims on the retry being processed.
+func TestApplyStopReturnsGoverningRecord(t *testing.T) {
+	store, js, k := openRecordsStore(t)
+	ctx := recordsContext(t)
+	now := time.Now().UTC()
+	decided := now.Add(-time.Minute).Unix()
+	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
+
+	result, stored, err := store.ApplyStop(ctx, k, stopCmd(3, target, decided, 60, "stored"), now)
+	if err != nil || result != Applied {
+		t.Fatalf("first ApplyStop = %v, %v; want applied", result, err)
+	}
+	want := Record{Seq: 3, State: StateStopped, Decided: decided, DurationSeconds: 60, ReasonPresent: true, Reason: "stored", Version: 1}
+	if stored != want {
+		t.Fatalf("applied record = %+v, want just-written %+v", stored, want)
+	}
+
+	retry := resumeCmd(3, target, decided+10)
+	retry.Reason = "retry claims"
+	result, stored, err = store.ApplyStop(ctx, k, retry, now)
+	if err != nil || result != Repeat {
+		t.Fatalf("same-seq ApplyStop = %v, %v; want repeat", result, err)
+	}
+	if stored != want {
+		t.Errorf("repeat record = %+v, want stored decision %+v", stored, want)
+	}
+
+	result, stored, err = store.ApplyStop(ctx, k, stopCmd(2, target, decided, 0, "stale"), now)
+	if err != nil || result != Stale {
+		t.Fatalf("lower-seq ApplyStop = %v, %v; want stale", result, err)
+	}
+	if stored != (Record{}) {
+		t.Errorf("stale record = %+v, want zero", stored)
+	}
+
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	if err := kv.Delete(ctx, StopKey(k, "skill", "org/guarded", "", "")); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	result, stored, err = store.ApplyStop(ctx, k, retry, now)
+	if err != nil || result != Repeat {
+		t.Fatalf("same-seq after delete = %v, %v; want repeat", result, err)
+	}
+	restored := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
+	if stored != restored {
+		t.Errorf("tombstone repeat record = %+v, want restored record %+v", stored, restored)
 	}
 }
 
@@ -116,7 +169,7 @@ func TestStopsSurviveRestart(t *testing.T) {
 	ctx := recordsContext(t)
 	now := time.Now().UTC()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "incident"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, now.Unix(), 0, "incident"), now); err != nil || got != Applied {
 		t.Fatalf("ApplyStop = %v, %v; want applied", got, err)
 	}
 	restarted, err := Open(ctx, js)
@@ -145,7 +198,7 @@ func TestTimedStopEndsAtDecided(t *testing.T) {
 	const decided int64 = 1_800_000_000
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
 	lateDelivery := time.Unix(decided+120, 0).UTC()
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 60, "timed"), lateDelivery); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 60, "timed"), lateDelivery); err != nil || got != Applied {
 		t.Fatalf("late timed ApplyStop = %v, %v; want applied", got, err)
 	}
 	sc := RunScope{
@@ -169,13 +222,13 @@ func TestResumeExactTarget(t *testing.T) {
 	tenant := appauth.ControlTarget{Kind: "tenant"}
 
 	// CTL-5: resuming the skill leaves the tenant-level stop in force.
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, skill, decided, 0, "skill"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, skill, decided, 0, "skill"), now); err != nil || got != Applied {
 		t.Fatalf("stop skill = %v, %v", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, tenant, decided, 0, "tenant"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, tenant, decided, 0, "tenant"), now); err != nil || got != Applied {
 		t.Fatalf("stop tenant = %v, %v", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, resumeCmd(2, skill, decided), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, resumeCmd(2, skill, decided), now); err != nil || got != Applied {
 		t.Fatalf("resume skill = %v, %v", got, err)
 	}
 	sc := RunScope{
@@ -189,10 +242,10 @@ func TestResumeExactTarget(t *testing.T) {
 
 	// CTL-6: resuming the tenant leaves an unrelated skill-level stop in force.
 	other := appauth.ControlTarget{Kind: "skill", Name: "org/other"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, other, decided, 0, "other skill"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, other, decided, 0, "other skill"), now); err != nil || got != Applied {
 		t.Fatalf("stop other skill = %v, %v", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, resumeCmd(2, tenant, decided), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, resumeCmd(2, tenant, decided), now); err != nil || got != Applied {
 		t.Fatalf("resume tenant = %v, %v", got, err)
 	}
 	scOther := RunScope{
@@ -234,10 +287,10 @@ func TestAppResumeLeavesOperatorStop(t *testing.T) {
 		t.Fatalf("put operator switch: %v", err)
 	}
 	target := appauth.ControlTarget{Kind: "tool", Name: "guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "app incident"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "app incident"), now); err != nil || got != Applied {
 		t.Fatalf("app stop = %v, %v", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, resumeCmd(2, target, decided), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, resumeCmd(2, target, decided), now); err != nil || got != Applied {
 		t.Fatalf("app resume = %v, %v", got, err)
 	}
 	entry, err := kv.Get(ctx, operatorKey)
@@ -268,7 +321,7 @@ func TestApplyConcurrentStopResume(t *testing.T) {
 	now := time.Now().UTC()
 	decided := now.Unix()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
-	if got, err := storeA.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "seed"), now); err != nil || got != Applied {
+	if got, _, err := storeA.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "seed"), now); err != nil || got != Applied {
 		t.Fatalf("seed stop seq 1 = %v, %v; want applied", got, err)
 	}
 
@@ -288,14 +341,14 @@ func TestApplyConcurrentStopResume(t *testing.T) {
 		err error
 	}, 1)
 	go func() {
-		res, err := storeA.ApplyStop(ctx, k, stopCmd(5, target, decided, 0, "stop"), now)
+		res, _, err := storeA.ApplyStop(ctx, k, stopCmd(5, target, decided, 0, "stop"), now)
 		stopResult <- struct {
 			res Result
 			err error
 		}{res, err}
 	}()
 	<-stopRead
-	if got, err := storeB.ApplyStop(ctx, k, resumeCmd(6, target, decided), now); err != nil || got != Applied {
+	if got, _, err := storeB.ApplyStop(ctx, k, resumeCmd(6, target, decided), now); err != nil || got != Applied {
 		close(resumeDone)
 		t.Fatalf("resume seq 6 = %v, %v; want applied", got, err)
 	}
@@ -316,10 +369,10 @@ func TestOneRecordPerTarget(t *testing.T) {
 	now := time.Now().UTC()
 	decided := now.Unix()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, target, decided, 0, "stop"), now); err != nil || got != Applied {
 		t.Fatalf("stop = %v, %v", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, resumeCmd(2, target, decided), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, resumeCmd(2, target, decided), now); err != nil || got != Applied {
 		t.Fatalf("resume = %v, %v", got, err)
 	}
 	kv, err := js.KeyValue(ctx, natsx.KVControls)
@@ -404,7 +457,7 @@ func TestOlderCommandCannotWinAfterDelete(t *testing.T) {
 	now := time.Now().UTC()
 	decided := now.Unix()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(5, target, decided, 0, "newer"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(5, target, decided, 0, "newer"), now); err != nil || got != Applied {
 		t.Fatalf("stop seq 5 = %v, %v; want applied", got, err)
 	}
 	kv, err := js.KeyValue(ctx, natsx.KVControls)
@@ -422,14 +475,14 @@ func TestOlderCommandCannotWinAfterDelete(t *testing.T) {
 	if err := kv.Delete(ctx, key); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(3, target, decided, 0, "older"), now); err != nil || got != Stale {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(3, target, decided, 0, "older"), now); err != nil || got != Stale {
 		t.Fatalf("older stop seq 3 after delete = %v, %v; want stale", got, err)
 	}
 	rec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
 	if rec.Seq != 5 {
 		t.Fatalf("tombstone record = %+v, want it to keep the last seq 5", rec)
 	}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(6, target, decided, 0, "newer still"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(6, target, decided, 0, "newer still"), now); err != nil || got != Applied {
 		t.Fatalf("stop seq 6 after delete = %v, %v; want applied", got, err)
 	}
 	rec = readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
@@ -446,7 +499,7 @@ func TestSameSeqAfterDeleteRestoresAndRepeats(t *testing.T) {
 	ctx := recordsContext(t)
 	now := time.Now().UTC()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(5, target, now.Unix(), 0, "newer"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(5, target, now.Unix(), 0, "newer"), now); err != nil || got != Applied {
 		t.Fatalf("stop seq 5 = %v, %v; want applied", got, err)
 	}
 	kv, err := js.KeyValue(ctx, natsx.KVControls)
@@ -457,7 +510,7 @@ func TestSameSeqAfterDeleteRestoresAndRepeats(t *testing.T) {
 	if err := kv.Delete(ctx, key); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(5, target, now.Unix(), 0, "newer"), now); err != nil || got != Repeat {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(5, target, now.Unix(), 0, "newer"), now); err != nil || got != Repeat {
 		t.Fatalf("same-seq stop after delete = %v, %v; want repeat", got, err)
 	}
 	rec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
@@ -488,7 +541,7 @@ func TestApplyStopValidatesTargets(t *testing.T) {
 	}
 	for i, tc := range cases {
 		cmd := stopCmd(uint64(i+1), tc.target, decided, 0, "reason")
-		if _, err := store.ApplyStop(ctx, k, cmd, now); err == nil {
+		if _, _, err := store.ApplyStop(ctx, k, cmd, now); err == nil {
 			t.Errorf("%s: ApplyStop accepted target %+v", tc.name, tc.target)
 		}
 	}
@@ -550,7 +603,7 @@ func TestApplyStopTargetKinds(t *testing.T) {
 		t.Fatalf("KeyValue: %v", err)
 	}
 	for _, tc := range cases {
-		if got, err := store.ApplyStop(ctx, k, stopCmd(1, tc.target, decided, 0, "reason"), now); err != nil || got != Applied {
+		if got, _, err := store.ApplyStop(ctx, k, stopCmd(1, tc.target, decided, 0, "reason"), now); err != nil || got != Applied {
 			t.Fatalf("%s: ApplyStop = %v, %v; want applied", tc.name, got, err)
 		}
 		entry, err := kv.Get(ctx, tc.want)

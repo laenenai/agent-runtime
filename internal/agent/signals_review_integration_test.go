@@ -75,7 +75,7 @@ func TestAppStopCancelsApprovalSignalled(t *testing.T) {
 	runID := w.start(mjti)
 	waitApprovalRequest(w.ctx, t, w.js, runID)
 	cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "thread", ID: w.settings.Thread}, "stop")
-	if _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
+	if _, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	out := w.waitRunOutput(t, runID)

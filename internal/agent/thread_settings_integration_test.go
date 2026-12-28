@@ -1055,7 +1055,7 @@ func (f *spaceControlsFixture) stopSkill(action, space string, seq uint64) {
 	if action == "resume" {
 		cmd.Reason = ""
 	}
-	if _, err := f.store.ApplyStop(f.ctx, f.tk, cmd, now); err != nil {
+	if _, _, err := f.store.ApplyStop(f.ctx, f.tk, cmd, now); err != nil {
 		f.t.Fatalf("ApplyStop(%s, %q, seq %d): %v", action, space, seq, err)
 	}
 }

@@ -309,7 +309,7 @@ func (a *api) ApplyAppControl(
 	applyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	at := time.Now().UTC()
-	result, err := store.ApplyStop(applyCtx, tenantKey, cmd, at)
+	result, stored, err := store.ApplyStop(applyCtx, tenantKey, cmd, at)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 	}
@@ -324,22 +324,50 @@ func (a *api) ApplyAppControl(
 	default:
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 	}
+	var action string
+	switch stored.State {
+	case appcontrols.StateStopped:
+		action = audit.ActionStop
+	case appcontrols.StateResumed:
+		action = audit.ActionResume
+	default:
+		slog.Warn("apigw: stored app control has unknown state", "jti", cmd.JTI)
+		return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
+	}
 	stopKey, err := appcontrols.StopKeyForCommand(tenantKey, cmd)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 	}
+	_, kind, name, hash, space, ok := appcontrols.ParseStopKey(stopKey)
+	if !ok {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
+	}
+	if kind == "tenant" {
+		// The tenant stop key is scoped by tenant key and has no name segment;
+		// the signed command's tenant is the target's external id.
+		name = cmd.Tenant
+	}
+	decided := time.Unix(stored.Decided, 0).UTC()
+	var until *time.Time
+	if stored.State == appcontrols.StateStopped && stored.DurationSeconds > 0 {
+		u := decided.Add(time.Duration(stored.DurationSeconds) * time.Second)
+		until = &u
+	}
 	rec := audit.ControlRecord{
 		Schema:      audit.ControlSchema,
-		Action:      cmd.Action,
-		Kind:        cmd.Target.Kind,
-		Name:        cmd.Target.Name,
+		Action:      action,
+		Kind:        kind,
+		Name:        name,
+		Hash:        hash,
+		Space:       space,
 		TenantKey:   tenantKey,
-		Reason:      cmd.Reason,
+		Reason:      stored.Reason,
 		By:          "app:" + cmd.Iss,
-		At:          at,
+		At:          decided,
+		Until:       until,
 		CausationID: cmd.JTI,
 	}
-	if err := audit.PublishAppControl(ctx, a.js, rec, stopKey, cmd.Seq); err != nil {
+	if err := audit.PublishAppControl(ctx, a.js, rec, stopKey, stored.Seq); err != nil {
 		// The switch is already written. An audit failure never changes the
 		// answer: APPLIED for a new command, STALE for a same-seq retry. Never
 		// log the tenant key or reason here.

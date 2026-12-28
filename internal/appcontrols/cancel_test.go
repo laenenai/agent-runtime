@@ -73,7 +73,7 @@ func TestCancelSeqSeparateFromThreadStop(t *testing.T) {
 	now := time.Now().UTC()
 	decided := now.Unix()
 	target := appauth.ControlTarget{Kind: "thread", ID: "s1"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(7, target, decided, 0, "thread stop"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(7, target, decided, 0, "thread stop"), now); err != nil || got != Applied {
 		t.Fatalf("thread stop seq 7 = %v, %v; want applied", got, err)
 	}
 	cmd := cancelCmd(1, decided)
@@ -87,7 +87,7 @@ func TestCancelSeqSeparateFromThreadStop(t *testing.T) {
 	if got, err := store.ApplyCancel(ctx, k, "at_1", cmd, now); err != nil || got != Applied {
 		t.Fatalf("cancel seq 9 = %v, %v; want applied", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, resumeCmd(8, target, decided), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, resumeCmd(8, target, decided), now); err != nil || got != Applied {
 		t.Fatalf("thread resume seq 8 after cancel seq 9 = %v, %v; want applied", got, err)
 	}
 }
@@ -236,7 +236,7 @@ func TestPurgeDoesNotResetSeq(t *testing.T) {
 	now := time.Now().UTC()
 	decided := now.Unix()
 	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
-	if got, err := store.ApplyStop(ctx, k, stopCmd(5, target, decided, 0, "newer"), now); err != nil || got != Applied {
+	if got, _, err := store.ApplyStop(ctx, k, stopCmd(5, target, decided, 0, "newer"), now); err != nil || got != Applied {
 		t.Fatalf("stop seq 5 = %v, %v", got, err)
 	}
 	kv, err := js.KeyValue(ctx, natsx.KVControls)
@@ -246,7 +246,7 @@ func TestPurgeDoesNotResetSeq(t *testing.T) {
 	if err := kv.Purge(ctx, StopKey(k, "skill", "org/guarded", "", "")); err != nil {
 		t.Fatalf("Purge: %v", err)
 	}
-	if _, err := store.ApplyStop(ctx, k, stopCmd(3, target, decided, 0, "older"), now); err == nil {
+	if _, _, err := store.ApplyStop(ctx, k, stopCmd(3, target, decided, 0, "older"), now); err == nil {
 		t.Fatal("older stop after a manual purge was accepted")
 	}
 }

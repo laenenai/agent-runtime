@@ -577,7 +577,7 @@ func TestContinuationToolStopped(t *testing.T) {
 	w, tool, _ := newContinuationWorld(t, contOpts{})
 	runID, mjti, asked := w.holdRun(t)
 	cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
-	if _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
+	if _, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	_, newMJTI, err := w.continueHeld(runID, mjti, asked, "approve")
@@ -698,7 +698,7 @@ func TestContinuationStopAfterPeekBeforeAction(t *testing.T) {
 			name: "tool stop",
 			inject: func(_ *testing.T, w *cancelWorld, _ string) error {
 				cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
-				_, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
+				_, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
 				return err
 			},
 			check: func(t *testing.T, w *cancelWorld, newRun string) {
@@ -946,7 +946,7 @@ func TestDecidedUnclaimedHeldRunEndsAtHeldUntil(t *testing.T) {
 			name: "re-check gave the claim back",
 			inject: func(w *cancelWorld) error {
 				cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
-				_, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
+				_, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC())
 				return err
 			},
 			after: func(t *testing.T, w *cancelWorld, newRun string, err error) {
@@ -1246,7 +1246,7 @@ func TestContinuationHeldStepStoppedEndsRun(t *testing.T) {
 			return
 		}
 		cmd := appStopCommand(w.settings, appauth.ControlTarget{Kind: "tool", Name: "write_note"}, "incident")
-		if _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
+		if _, _, err := w.store.ApplyStop(w.ctx, w.tk, cmd, time.Now().UTC()); err != nil {
 			t.Errorf("ApplyStop: %v", err)
 		}
 	})

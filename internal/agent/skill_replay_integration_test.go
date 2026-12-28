@@ -133,7 +133,7 @@ func TestSkillReplayScopeUsesJournaledRefs(t *testing.T) {
 	}
 	settings := appLimitSettings("t1", "s1")
 	cmd := appStopCommand(settings, appauth.ControlTarget{Kind: "skill", Name: "guarded"}, "incident")
-	if _, err := store.ApplyStop(ctx, tenancy.KeyFor(settings.Iss, settings.Tenant), cmd, time.Now().UTC()); err != nil {
+	if _, _, err := store.ApplyStop(ctx, tenancy.KeyFor(settings.Iss, settings.Tenant), cmd, time.Now().UTC()); err != nil {
 		t.Fatalf("ApplyStop: %v", err)
 	}
 	prompts, _, out := swapSkillsOnReplay(t, replaySkillCatalog(t, "Another skill.", "other"), func(w *agent.RunWorkflow, _ func() *appLimitsHarness) {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	v1 "github.com/laenenai/agent-runtime/gen/go/laenenai/agentruntime/v1"
+	"github.com/laenenai/agent-runtime/internal/appauth"
 	"github.com/laenenai/agent-runtime/internal/audit"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -186,5 +187,184 @@ func TestApplyAppControlAuditFailureStillApplied(t *testing.T) {
 	res, err := applyControl(ctx, f.clientWith(nil), raw)
 	if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
 		t.Fatalf("ApplyAppControl with unavailable audit = %v, %v; want applied", res, err)
+	}
+}
+
+// TestApplyAppControlBackfillUsesStoredDecision proves a validly signed retry
+// cannot rewrite the stored action or reason while repairing a failed publish.
+func TestApplyAppControlBackfillUsesStoredDecision(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		retryAction   string
+		retryReason   string
+		wantCausation string
+	}{
+		{name: "different action", retryAction: audit.ActionResume, retryReason: "retry claims resume", wantCausation: "stored-stop-retry-action"},
+		{name: "different reason", retryAction: audit.ActionStop, retryReason: "retry reason", wantCausation: "stored-stop-retry-reason"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newControlAppFixture(t, controlAppOpts{})
+			ctx := controlTestContext(t)
+			decided := time.Now().Add(-time.Minute).Unix()
+			command := func(jti, action, reason string) string {
+				return f.command(f.app, map[string]any{
+					"jti": jti, "action": action, "reason": reason, "seq": 9, "decided": decided,
+					"target": map[string]any{"kind": "tool", "name": "app/guarded"},
+				})
+			}
+			if err := f.js.DeleteStream(ctx, natsx.StreamAuditEvents); err != nil {
+				t.Fatalf("delete audit stream: %v", err)
+			}
+			first, err := applyControl(ctx, f.clientWith(nil), command(tc.wantCausation+"-first", audit.ActionStop, "stored reason"))
+			if err != nil || first.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+				t.Fatalf("first ApplyAppControl = %v, %v; want applied", first, err)
+			}
+			if err := natsx.EnsureStreams(ctx, f.js, 1); err != nil {
+				t.Fatalf("restore audit stream: %v", err)
+			}
+			second, err := applyControl(ctx, f.clientWith(nil), command(tc.wantCausation, tc.retryAction, tc.retryReason))
+			if err != nil || second.GetResult() != v1.ApplyAppControlResponse_RESULT_STALE {
+				t.Fatalf("same-seq retry = %v, %v; want stale", second, err)
+			}
+			key := tenancy.KeyFor(controlAppIssuer, "t1")
+			msgs := appAuditMessagesOn(ctx, t, f.js, audit.ControlSubject(key))
+			if len(msgs) != 1 {
+				t.Fatalf("backfilled control audit records = %d, want one", len(msgs))
+			}
+			var rec audit.ControlRecord
+			if err := json.Unmarshal(msgs[0].data, &rec); err != nil {
+				t.Fatalf("decode control audit record: %v", err)
+			}
+			if rec.Action != audit.ActionStop || rec.Reason != "stored reason" {
+				t.Errorf("backfilled action/reason = %q/%q, want stored stop/stored reason", rec.Action, rec.Reason)
+			}
+			if wantAt := time.Unix(decided, 0).UTC(); !rec.At.Equal(wantAt) {
+				t.Errorf("backfilled at = %v, want stored decision time %v", rec.At, wantAt)
+			}
+			if rec.CausationID != tc.wantCausation {
+				t.Errorf("causation id = %q, want publishing retry %q", rec.CausationID, tc.wantCausation)
+			}
+		})
+	}
+}
+
+// TestApplyAppControlAuditTargetIdentity covers every stop/resume target kind
+// in §10. ID-kind targets use their IDs, including a thread's internal ID.
+func TestApplyAppControlAuditTargetIdentity(t *testing.T) {
+	t.Parallel()
+	decided := time.Now().Add(-time.Minute).Unix()
+	const hash = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	for _, tc := range []struct {
+		kind                string
+		target              map[string]any
+		wantName            string
+		wantHash, wantSpace string
+	}{
+		{kind: "tool", target: map[string]any{"kind": "tool", "name": "app/guarded", "space": "spc_1"}, wantName: "app/guarded", wantSpace: "spc_1"},
+		{kind: "skill", target: map[string]any{"kind": "skill", "name": "org/guarded", "hash": hash, "space": "spc_1"}, wantName: "org/guarded", wantHash: hash, wantSpace: "spc_1"},
+		{kind: "thread", target: map[string]any{"kind": "thread", "id": "s1"}, wantName: appauth.InternalThreadID(controlAppIssuer, "s1")},
+		{kind: "run", target: map[string]any{"kind": "run", "id": "r1"}, wantName: "r1"},
+		{kind: "space", target: map[string]any{"kind": "space", "id": "spc_1"}, wantName: "spc_1"},
+		{kind: "tenant", target: map[string]any{"kind": "tenant"}, wantName: "t1"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			opts := controlAppOpts{}
+			if tc.kind == "thread" {
+				settings := appauth.Settings{Iss: controlAppIssuer, Tenant: "t1", Thread: "s1", Space: "spc_1"}
+				opts.settings = map[string]appauth.Settings{threadSettingsKey(controlAppIssuer, "t1", "s1"): settings}
+			}
+			f := newControlAppFixture(t, opts)
+			ctx := controlTestContext(t)
+			if tc.kind == "run" {
+				seedExpiredRun(ctx, t, f)
+			}
+			raw := f.command(f.app, map[string]any{"target": tc.target, "decided": decided})
+			res, err := applyControl(ctx, f.clientWith(nil), raw)
+			if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+				t.Fatalf("ApplyAppControl = %v, %v; want applied", res, err)
+			}
+			key := tenancy.KeyFor(controlAppIssuer, "t1")
+			msgs := appAuditMessagesOn(ctx, t, f.js, audit.ControlSubject(key))
+			if len(msgs) != 1 {
+				t.Fatalf("control audit records = %d, want one", len(msgs))
+			}
+			var rec struct {
+				Action string    `json:"action"`
+				Kind   string    `json:"kind"`
+				Name   string    `json:"name"`
+				Hash   string    `json:"hash"`
+				Space  string    `json:"space"`
+				At     time.Time `json:"at"`
+			}
+			if err := json.Unmarshal(msgs[0].data, &rec); err != nil {
+				t.Fatalf("decode control audit record: %v", err)
+			}
+			if rec.Action != audit.ActionStop || rec.Kind != tc.kind || rec.Name == "" || rec.Name != tc.wantName {
+				t.Errorf("record target = %s %s %q, want non-empty %s %q", rec.Action, rec.Kind, rec.Name, tc.kind, tc.wantName)
+			}
+			if rec.Hash != tc.wantHash || rec.Space != tc.wantSpace {
+				t.Errorf("record hash/space = %q/%q, want %q/%q", rec.Hash, rec.Space, tc.wantHash, tc.wantSpace)
+			}
+			if wantAt := time.Unix(decided, 0).UTC(); !rec.At.Equal(wantAt) {
+				t.Errorf("record at = %v, want decision time %v", rec.At, wantAt)
+			}
+		})
+	}
+}
+
+// TestApplyAppControlAuditUsesDecisionTimes separates decision time from
+// delivery time and preserves only a timed stop's expiry.
+func TestApplyAppControlAuditUsesDecisionTimes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		action     string
+		duration   int64
+		untilAfter int64
+	}{
+		{name: "timed stop", action: audit.ActionStop, duration: 90, untilAfter: 90},
+		{name: "indefinite stop", action: audit.ActionStop},
+		{name: "resume", action: audit.ActionResume},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newControlAppFixture(t, controlAppOpts{})
+			ctx := controlTestContext(t)
+			decided := time.Now().Add(-time.Minute).Unix()
+			reason := "incident"
+			if tc.action == audit.ActionResume {
+				reason = ""
+			}
+			raw := f.command(f.app, map[string]any{
+				"action": tc.action, "reason": reason, "decided": decided, "duration_seconds": tc.duration,
+				"target": map[string]any{"kind": "tool", "name": "app/guarded"},
+			})
+			res, err := applyControl(ctx, f.clientWith(nil), raw)
+			if err != nil || res.GetResult() != v1.ApplyAppControlResponse_RESULT_APPLIED {
+				t.Fatalf("ApplyAppControl = %v, %v; want applied", res, err)
+			}
+			key := tenancy.KeyFor(controlAppIssuer, "t1")
+			msgs := appAuditMessagesOn(ctx, t, f.js, audit.ControlSubject(key))
+			if len(msgs) != 1 {
+				t.Fatalf("control audit records = %d, want one", len(msgs))
+			}
+			var rec audit.ControlRecord
+			if err := json.Unmarshal(msgs[0].data, &rec); err != nil {
+				t.Fatalf("decode control audit record: %v", err)
+			}
+			if wantAt := time.Unix(decided, 0).UTC(); !rec.At.Equal(wantAt) {
+				t.Errorf("at = %v, want decision time %v", rec.At, wantAt)
+			}
+			if tc.untilAfter == 0 {
+				if rec.Until != nil {
+					t.Errorf("until = %v, want none", rec.Until)
+				}
+			} else {
+				wantUntil := time.Unix(decided+tc.untilAfter, 0).UTC()
+				if rec.Until == nil || !rec.Until.Equal(wantUntil) {
+					t.Errorf("until = %v, want %v", rec.Until, wantUntil)
+				}
+			}
+		})
 	}
 }
