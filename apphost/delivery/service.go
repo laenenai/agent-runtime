@@ -268,11 +268,14 @@ func (s *Service) SearchSkills(ctx context.Context, request *connect.Request[ski
 		return nil, internalError()
 	}
 	nextPageToken := ""
+	next := offset + pageSize
 	if len(matches) > pageSize {
 		matches = matches[:pageSize]
-		nextPageToken = s.pages.Encode(binding, offset+pageSize)
-		if nextPageToken == "" {
-			return nil, internalError()
+		if next <= MaxSearchOffset {
+			nextPageToken = s.pages.Encode(binding, next)
+			if nextPageToken == "" {
+				return nil, internalError()
+			}
 		}
 	}
 	hits := make([]*skillsv1.SkillHit, 0, len(matches))

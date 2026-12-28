@@ -470,6 +470,52 @@ func TestSearchPaging(t *testing.T) {
 	}
 }
 
+func TestSearchPagingStopsAtMaxOffset(t *testing.T) {
+	f := newFixture(t)
+	for i := range 1100 {
+		putVersion(t, f.store, fmt.Sprintf("org/boundary%04d", i), "v1", domain.VersionApproved, admittingPolicy())
+	}
+
+	token := ""
+	pages, hits := 0, 0
+	var exactBoundaryToken string
+	for {
+		response, err := search(f.ctx, t, f.service, validRunState(), "find", 50, token)
+		if err != nil {
+			t.Fatalf("page %d with an issued token was refused: %v", pages+1, err)
+		}
+		pages++
+		if len(response.Hits) != 50 {
+			t.Fatalf("page %d contains %d hits; want 50", pages, len(response.Hits))
+		}
+		hits += len(response.Hits)
+		switch pages {
+		case 20:
+			// Offset 950 + page size 50 is exactly the accepted boundary.
+			exactBoundaryToken = response.NextPageToken
+			if exactBoundaryToken == "" {
+				t.Fatal("the page ending at offset 1000 issued no token")
+			}
+		case 21:
+			// Reaching this page proves the offset-1000 token decoded and was
+			// accepted. Its own continuation would be 1050 and must not exist.
+			if token != exactBoundaryToken || exactBoundaryToken == "" {
+				t.Fatal("the exact-boundary token was not used for this page")
+			}
+			if response.NextPageToken != "" {
+				t.Fatal("the page at offset 1000 issued a continuation past the cap")
+			}
+		}
+		if response.NextPageToken == "" {
+			break
+		}
+		token = response.NextPageToken
+	}
+	if pages != 21 || hits != 1050 {
+		t.Fatalf("walked %d pages and %d hits; want 21 pages and 1050 hits ending at the cap", pages, hits)
+	}
+}
+
 func TestSearchEmptyIdentical(t *testing.T) {
 	f := newFixture(t)
 	putVersion(t, f.store, "org/local-only", "v1", domain.VersionApproved, localOnlyPolicy())
