@@ -234,11 +234,11 @@ func TestBundleAuditFailureFailsClosed(t *testing.T) {
 	path := bundlePath(version.Name, version.Hash)
 
 	failed := environment.request(context.Background(), http.MethodGet, "appa", path, token)
-	if failed.Code != http.StatusInternalServerError || failed.Body.Len() != 0 || failed.Header().Get("Content-Type") == "application/gzip" {
-		t.Fatalf(
-			"audit failure response = status %d, body length %d, Content-Type %q; want 500, zero and non-gzip",
-			failed.Code, failed.Body.Len(), failed.Header().Get("Content-Type"),
-		)
+	// The answer is the uniform JSON error every other failure uses, and
+	// not one byte of the bundle.
+	requireBundleError(t, failed, http.StatusInternalServerError, "internal")
+	if failed.Header().Get("Content-Type") == "application/gzip" || bytes.Contains(failed.Body.Bytes(), data) {
+		t.Fatalf("audit failure response leaked the bundle: Content-Type %q", failed.Header().Get("Content-Type"))
 	}
 
 	served := environment.request(context.Background(), http.MethodGet, "appa", path, token)

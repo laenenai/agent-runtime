@@ -88,9 +88,7 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 				auditErr := s.store.AppendDeliveryAudit(auditCtx, audit)
 				cancelAudit()
 				if auditErr != nil {
-					w.Header().Set("Cache-Control", "no-store")
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusInternalServerError)
+					vhost.WriteJSONError(w, http.StatusInternalServerError, "internal")
 					return
 				}
 				timeout := s.bundleWriteTimeout
