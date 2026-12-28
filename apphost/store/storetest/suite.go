@@ -336,6 +336,47 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 			t.Errorf("decision crossed tenant: state=%s, err=%v", got.State, err)
 		}
 	})
+	t.Run("ListVersionsNeverCrossesTenant", func(t *testing.T) {
+		f := newFixture(t, newStore)
+		create(t, f, issuerA, tenantA, "org/x", hash1, start)
+		create(t, f, issuerA, tenantA, "org/y", hash2, start)
+		create(t, f, issuerA, tenantB, "org/x", hash1, start)
+		create(t, f, issuerA, "", "platform/x", hash3, start)
+		for _, tc := range []struct {
+			tenant domain.Tenant
+			name   domain.QualifiedName
+			want   []string
+		}{
+			{tenantA, "", []string{"org/x", "org/y"}},
+			{tenantA, "org/x", []string{"org/x"}},
+			{tenantB, "", []string{"org/x"}},
+			{tenantB, "org/y", nil},
+			{"", "", []string{"platform/x"}},
+			{"", "org/x", nil},
+		} {
+			got, err := f.s.ListVersions(f.ctx, issuerA, tc.tenant, tc.name)
+			if err != nil {
+				t.Fatalf("ListVersions(%q, %q): %v", tc.tenant, tc.name, err)
+			}
+			names := []string{}
+			for _, version := range got {
+				if version.Tenant != tc.tenant {
+					t.Errorf("ListVersions(%q, %q) returned a row of tenant %q", tc.tenant, tc.name, version.Tenant)
+				}
+				names = append(names, string(version.Name))
+			}
+			if len(names) != len(tc.want) {
+				t.Errorf("ListVersions(%q, %q) = %v, want %v", tc.tenant, tc.name, names, tc.want)
+				continue
+			}
+			for i := range names {
+				if names[i] != tc.want[i] {
+					t.Errorf("ListVersions(%q, %q) = %v, want %v", tc.tenant, tc.name, names, tc.want)
+					break
+				}
+			}
+		}
+	})
 	t.Run("UsableNeverCrossesTenant", func(t *testing.T) {
 		f := newFixture(t, newStore)
 		publishApproved(t, f, issuerA, tenantA, "org/x", hash1, start)
