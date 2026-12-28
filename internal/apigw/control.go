@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sort"
@@ -307,13 +308,30 @@ func (a *api) ApplyAppControl(
 	}
 	applyCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	result, err := store.ApplyStop(applyCtx, tenantKey, cmd, time.Now().UTC())
+	at := time.Now().UTC()
+	result, err := store.ApplyStop(applyCtx, tenantKey, cmd, at)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 	}
 	out := v1.ApplyAppControlResponse_RESULT_STALE
 	if result == appcontrols.Applied {
 		out = v1.ApplyAppControlResponse_RESULT_APPLIED
+		rec := audit.ControlRecord{
+			Schema:    audit.ControlSchema,
+			Action:    cmd.Action,
+			Kind:      cmd.Target.Kind,
+			Name:      cmd.Target.Name,
+			TenantKey: tenantKey,
+			Reason:    cmd.Reason,
+			By:        "app:" + cmd.Iss,
+			At:        at,
+		}
+		if err := audit.PublishAppControl(ctx, a.js, rec, cmd.JTI); err != nil {
+			// The switch is already written. Unavailable means "not applied" to
+			// the app, so an audit failure must still answer APPLIED, not invite
+			// a retry under a new jti. Never log the tenant key or reason here.
+			slog.Warn("apigw: publish the app control audit record", "action", cmd.Action, "jti", cmd.JTI, "error", err)
+		}
 	}
 	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
 }

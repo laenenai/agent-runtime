@@ -734,7 +734,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	// lower. The ceiling covers the inputs, so the join is the ceiling.
 	start = effective.Ceiling
 
-	files, _, err := a.stageFiles(ctx, tenantKey, internalID, appName, req.devFiles, req.inputFiles)
+	files, storedInputs, err := a.stageFiles(ctx, tenantKey, internalID, appName, req.devFiles, req.inputFiles)
 	if err != nil {
 		return "", err
 	}
@@ -783,6 +783,7 @@ func (a *api) appSend(ctx context.Context, raw string, req appSendRequest) (stri
 	if !natsx.ValidID(out.RunID) {
 		return "", connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
 	}
+	a.publishInputAudit(ctx, tenantKey, internalID, out.RunID, storedInputs)
 	return out.RunID, nil
 }
 

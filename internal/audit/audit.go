@@ -147,23 +147,24 @@ const (
 )
 
 // ControlRecord is one switch change: who did what, for which scope, why, and
-// until when. The reason is the operator's own text; it is the only
-// operator-supplied content this record carries.
+// until when. Reason is caller-supplied text and the only free-form content
+// this record carries.
 type ControlRecord struct {
-	Schema         string      `json:"schema"`
-	Action         string      `json:"action"`
-	Kind           string      `json:"kind"`
-	Name           string      `json:"name,omitempty"`
-	TenantKey      tenancy.Key `json:"tenant_key,omitzero"`
-	Reason         string      `json:"reason,omitempty"`
-	By             string      `json:"by"`
-	At             time.Time   `json:"at"`
-	Until          *time.Time  `json:"until,omitempty"`
-	PreviousReason string      `json:"previous_reason,omitempty"`
-	EventID        string      `json:"event_id"`
-	CorrelationID  string      `json:"correlation_id,omitempty"`
-	CausationID    string      `json:"causation_id,omitempty"`
-	TraceID        string      `json:"trace_id,omitempty"`
+	Schema    string      `json:"schema"`
+	Action    string      `json:"action"`
+	Kind      string      `json:"kind"`
+	Name      string      `json:"name,omitempty"`
+	TenantKey tenancy.Key `json:"tenant_key,omitzero"`
+	Reason    string      `json:"reason,omitempty"`
+	// By names the operator, or the app issuer as "app:<issuer>" for app controls.
+	By             string     `json:"by"`
+	At             time.Time  `json:"at"`
+	Until          *time.Time `json:"until,omitempty"`
+	PreviousReason string     `json:"previous_reason,omitempty"`
+	EventID        string     `json:"event_id"`
+	CorrelationID  string     `json:"correlation_id,omitempty"`
+	CausationID    string     `json:"causation_id,omitempty"`
+	TraceID        string     `json:"trace_id,omitempty"`
 }
 
 // Subject is the NATS subject carrying a tenant's run audit records. key must
@@ -282,6 +283,32 @@ func PublishControl(ctx context.Context, js jetstream.JetStream, rec ControlReco
 	msgID := fmt.Sprintf("control/%d", revision)
 	if err := publishMsg(ctx, js, ControlSubject(rec.TenantKey), data, msgID); err != nil {
 		return fmt.Errorf("audit: publish control %s: %w", rec.Action, err)
+	}
+	return nil
+}
+
+// PublishAppControl writes an applied app stop or resume with Nats-Msg-Id
+// appcontrol/<jti>. App-control revisions belong to a different store than
+// operator revisions, so the jti namespace prevents cross-store ID collisions.
+func PublishAppControl(ctx context.Context, js jetstream.JetStream, rec ControlRecord, jti string) error {
+	if err := validateTenantKey(rec.TenantKey); err != nil {
+		return fmt.Errorf("audit: publish app control: tenant key: %w", err)
+	}
+	switch rec.Action {
+	case ActionStop, ActionResume:
+	default:
+		return fmt.Errorf("audit: publish app control: unknown action %q", rec.Action)
+	}
+	if !natsx.ValidID(jti) {
+		return fmt.Errorf("audit: publish app control: jti: %w", natsx.ErrInvalidID)
+	}
+	fillAuditIDs(ctx, &rec.CorrelationID, &rec.TraceID)
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("audit: encode app control %s: %w", rec.Action, err)
+	}
+	if err := publishMsg(ctx, js, ControlSubject(rec.TenantKey), data, "appcontrol/"+jti); err != nil {
+		return fmt.Errorf("audit: publish app control %s: %w", rec.Action, err)
 	}
 	return nil
 }

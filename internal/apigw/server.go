@@ -616,33 +616,39 @@ func (a *api) SendMessage(
 	if !natsx.ValidID(out.RunID) {
 		return nil, connect.NewError(connect.CodeInternal, errors.New("thread returned an invalid run id"))
 	}
-	if len(storedInputs) > 0 && a.js != nil {
-		rec := audit.InputRecord{
-			Schema:    audit.InputSchema,
-			TenantKey: c.tenantKey,
-			Thread:    threadID,
-			Run:       out.RunID,
-			Files:     make([]audit.InputFileRecord, 0, len(storedInputs)),
-		}
-		for _, stored := range storedInputs {
-			rec.Files = append(rec.Files, audit.InputFileRecord{
-				Name:   stored.Name,
-				Size:   stored.Size,
-				SHA256: stored.SHA256,
-			})
-		}
-		if err := audit.PublishInput(ctx, a.js, rec); err != nil {
-			// The run has started; a failed audit write must not invite a retry
-			// that would be refused as a run in progress. Log the identity of
-			// the record, never the input URL.
-			attrs := []any{"run", out.RunID, "error", err}
-			if isAppThreadID(threadID) {
-				attrs = append(attrs, "at", threadID)
-			}
-			slog.Warn("apigw: publish the input audit record", attrs...)
-		}
-	}
+	a.publishInputAudit(ctx, c.tenantKey, threadID, out.RunID, storedInputs)
 	return connect.NewResponse(&v1.SendMessageResponse{RunId: out.RunID}), nil
+}
+
+// publishInputAudit builds and publishes one content-free intake record. The
+// run has already started, so publication failure is logged and never returned:
+// retrying the request could not repair the record without starting another run.
+func (a *api) publishInputAudit(ctx context.Context, tenantKey tenancy.Key, threadID, runID string, storedInputs []inputfetch.Stored) {
+	if len(storedInputs) == 0 || a.js == nil {
+		return
+	}
+	rec := audit.InputRecord{
+		Schema:    audit.InputSchema,
+		TenantKey: tenantKey,
+		Thread:    threadID,
+		Run:       runID,
+		Files:     make([]audit.InputFileRecord, 0, len(storedInputs)),
+	}
+	for _, stored := range storedInputs {
+		rec.Files = append(rec.Files, audit.InputFileRecord{
+			Name:   stored.Name,
+			Size:   stored.Size,
+			SHA256: stored.SHA256,
+		})
+	}
+	if err := audit.PublishInput(ctx, a.js, rec); err != nil {
+		// Log only the record's identifiers and error, never an input URL.
+		attrs := []any{"run", runID, "error", err}
+		if isAppThreadID(threadID) {
+			attrs = append(attrs, "at", threadID)
+		}
+		slog.Warn("apigw: publish the input audit record", attrs...)
+	}
 }
 
 // ListModels returns the model allowlist and the model a message that names

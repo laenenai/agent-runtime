@@ -50,6 +50,7 @@ type appSender struct {
 	settings     appauth.Settings
 	capabilities map[appauth.Capability]appauth.Endpoint
 	settingsErr  error
+	sendErr      error
 	last         agent.SendInput
 	sent         bool
 	sends        int
@@ -90,6 +91,9 @@ func (s *appSender) Call(_ context.Context, service, key, handler string, in, ou
 		sent, ok := in.(agent.GateSendInput)
 		if !ok || service != agent.ThreadGateServiceName || key != "" {
 			return errors.New("apigw_test: unexpected Send call")
+		}
+		if s.sendErr != nil {
+			return s.sendErr
 		}
 		s.sendKey = sent.ThreadKey
 		s.last = sent.Send
