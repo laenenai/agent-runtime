@@ -54,6 +54,8 @@ type Service struct {
 	limiter *ratelimit.Limiter
 	logger  *slog.Logger
 	now     func() time.Time
+
+	bundleWriteTimeout time.Duration
 }
 
 // NewService constructs a SkillDelivery service.

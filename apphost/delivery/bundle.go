@@ -19,6 +19,7 @@ import (
 const (
 	bundlePathPrefix   = "/skills/v1/bundles/"
 	bundleAuditTimeout = 5 * time.Second
+	bundleWriteTimeout = 30 * time.Second
 )
 
 // ParseBundlePath matches the two raw bundle segments, then percent-decodes
@@ -50,8 +51,8 @@ func ParseBundlePath(escapedPath string) (domain.QualifiedName, domain.SkillHash
 
 // BundleHandler serves one verified bundle after authentication, rate
 // limiting, syntactic validation, visibility, approval and stop checks. The
-// semaphore covers the blob read and hash verification; waiting is bounded by
-// the request context, and an acquired slot is released on every return.
+// semaphore covers the verified read, audit and response write; waiting is
+// bounded by the request context, and an acquired slot is released on every path.
 func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurrent int) http.Handler {
 	semaphore := make(chan struct{}, maxConcurrent)
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -70,7 +71,40 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 		status, code, outcome := http.StatusInternalServerError, "internal", "internal"
 		var data []byte
 		var etag, retryHeader string
+		slotHeld := false
 		defer func(ctx context.Context) {
+			// This defer runs after the audit and after any response body write.
+			// Until then the verified bundle still counts against the memory cap.
+			defer func() {
+				if slotHeld {
+					<-semaphore
+				}
+			}()
+			if status == http.StatusOK {
+				timeout := s.bundleWriteTimeout
+				if timeout == 0 {
+					timeout = bundleWriteTimeout
+				}
+				deadlineErr := http.NewResponseController(w).SetWriteDeadline(s.now().Add(timeout))
+				if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
+					status, code, outcome = http.StatusInternalServerError, "internal", "write_failed"
+					data, retryHeader = nil, ""
+				} else {
+					w.Header().Set("Content-Type", "application/gzip")
+					w.Header().Set("Cache-Control", "private, immutable")
+					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+					w.Header().Set("ETag", `"`+etag+`"`)
+					w.WriteHeader(status)
+					if _, err := w.Write(data); err != nil {
+						outcome = "write_failed"
+					}
+					audit.Outcome = outcome
+					auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(ctx), bundleAuditTimeout)
+					defer cancelAudit()
+					_ = s.store.AppendDeliveryAudit(auditCtx, audit)
+					return
+				}
+			}
 			audit.Outcome = outcome
 			// A client cancellation does not cancel the mandatory delivery audit.
 			// Bound its independent lifetime so a failed audit cannot hang the answer.
@@ -79,15 +113,6 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 			if err := s.store.AppendDeliveryAudit(auditCtx, audit); err != nil {
 				status, code = http.StatusInternalServerError, "internal"
 				data, retryHeader = nil, ""
-			}
-			if status == http.StatusOK {
-				w.Header().Set("Content-Type", "application/gzip")
-				w.Header().Set("Cache-Control", "private, immutable")
-				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-				w.Header().Set("ETag", `"`+etag+`"`)
-				w.WriteHeader(status)
-				_, _ = w.Write(data)
-				return
 			}
 			if retryHeader != "" {
 				w.Header().Set("Retry-After", retryHeader)
@@ -158,7 +183,7 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 
 		select {
 		case semaphore <- struct{}{}:
-			defer func() { <-semaphore }()
+			slotHeld = true
 		case <-request.Context().Done():
 			return
 		}
