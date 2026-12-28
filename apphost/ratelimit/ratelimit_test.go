@@ -535,6 +535,45 @@ func TestLimiterCapRefusesNewKeysFailClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("a call with room for only some of its new keys is refused whole", func(t *testing.T) {
+		t.Parallel()
+		now, _ := newClock(testStart)
+		// Cap 6 with one call's 4 buckets live leaves room for 2 of the
+		// 4 new buckets a fresh call needs: partial room. The call must
+		// be refused whole, creating none of them and counting nothing.
+		limiter := ratelimit.NewBounded(ratelimit.Defaults, now, 6)
+
+		callA := runKey(testApp, "dep-a", "ten-a", "thr-a", "run-a")
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); !ok {
+			t.Fatal("call A was refused")
+		}
+		if got := ratelimit.LiveKeys(limiter); got != 4 {
+			t.Fatalf("live keys = %d; want call A's 4 buckets", got)
+		}
+
+		callC := runKey(testApp, "dep-c", "ten-c", "thr-c", "run-c")
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callC); ok {
+			t.Fatal("a call needing 4 new buckets with room for 2 was admitted")
+		}
+		if got := limiter.RefusedAtCap(); got != 1 {
+			t.Fatalf("cap refusals = %d; want 1", got)
+		}
+		if got := ratelimit.LiveKeys(limiter); got != 4 {
+			t.Fatalf("the refused call left %d live keys; want 4: it must create none of its buckets, not the 2 that fit", got)
+		}
+
+		// Nothing was counted on any bucket: call A still has exactly
+		// its remaining run budget (PerRun 30, one used).
+		for i := 0; i < 29; i++ {
+			if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); !ok {
+				t.Fatalf("call A's %dth call was refused; the cap refusal must count nothing", i+2)
+			}
+		}
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); ok {
+			t.Fatal("call A was admitted past its run limit")
+		}
+	})
+
 	t.Run("a call needing exactly the room left is admitted at the boundary", func(t *testing.T) {
 		t.Parallel()
 		now, _ := newClock(testStart)
