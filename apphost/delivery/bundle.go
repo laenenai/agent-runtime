@@ -81,6 +81,19 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 				}
 			}()
 			if status == http.StatusOK {
+				// The write deadline is set before the ok audit: a connection that
+				// cannot bound the write answers the uniform internal error, and
+				// its audit row says internal, never ok.
+				timeout := s.bundleWriteTimeout
+				if timeout == 0 {
+					timeout = bundleWriteTimeout
+				}
+				if err := http.NewResponseController(w).SetWriteDeadline(s.now().Add(timeout)); err != nil {
+					status, code, outcome = http.StatusInternalServerError, "internal", "internal"
+					data = nil
+				}
+			}
+			if status == http.StatusOK {
 				// Delivery is fail-closed on its mandatory ok audit. This append
 				// finishes before any success header or bundle byte is written.
 				audit.Outcome = outcome
@@ -88,15 +101,6 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 				auditErr := s.store.AppendDeliveryAudit(auditCtx, audit)
 				cancelAudit()
 				if auditErr != nil {
-					vhost.WriteJSONError(w, http.StatusInternalServerError, "internal")
-					return
-				}
-				timeout := s.bundleWriteTimeout
-				if timeout == 0 {
-					timeout = bundleWriteTimeout
-				}
-				deadlineErr := http.NewResponseController(w).SetWriteDeadline(s.now().Add(timeout))
-				if deadlineErr != nil {
 					vhost.WriteJSONError(w, http.StatusInternalServerError, "internal")
 					return
 				}
