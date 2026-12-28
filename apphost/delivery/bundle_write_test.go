@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"github.com/laenenai/agent-runtime/apphost/delivery"
 	"github.com/laenenai/agent-runtime/apphost/domain"
 	"github.com/laenenai/agent-runtime/apphost/ratelimit"
+	"github.com/laenenai/agent-runtime/apphost/store"
 	"github.com/laenenai/agent-runtime/apphost/store/memstore"
 	"github.com/laenenai/agent-runtime/apphost/vhost"
 )
@@ -191,15 +193,61 @@ func TestBundleSlowReaderReleasesSlotAtDeadline(t *testing.T) {
 	}
 
 	audits, err := registry.DeliveryAudits(context.Background(), testIssuer)
-	if err != nil || len(audits) != 2 {
-		t.Fatalf("delivery audits = %+v, %v; want slow-reader write_failed followed by second ok", audits, err)
+	if err != nil || len(audits) != 3 {
+		t.Fatalf("delivery audits = %+v, %v; want slow-reader ok and write_failed followed by second ok", audits, err)
 	}
-	if audits[0].Outcome != "write_failed" || audits[1].Outcome != "ok" {
-		t.Fatalf("audit outcomes = %q, %q; want write_failed, ok", audits[0].Outcome, audits[1].Outcome)
+	for index, wantOutcome := range []string{"ok", "write_failed", "ok"} {
+		audit := audits[index]
+		if audit.Outcome != wantOutcome {
+			t.Errorf("audit[%d].Outcome = %q; want %q", index, audit.Outcome, wantOutcome)
+		}
+		if audit.Tenant != "" || audit.Deployment != "" || audit.Sub != "" || audit.Thread != "" ||
+			audit.MJTI != "" || audit.JTI != "" || audit.Scope != "" || audit.SkillName != "" || audit.SkillHash != "" {
+			t.Errorf("audit[%d] contains a claim, name or hash: %+v", index, audit)
+		}
 	}
-	failed := audits[0]
-	if failed.Tenant != "" || failed.Deployment != "" || failed.Sub != "" || failed.Thread != "" ||
-		failed.MJTI != "" || failed.JTI != "" || failed.Scope != "" || failed.SkillName != "" || failed.SkillHash != "" {
-		t.Fatalf("write_failed audit contains a claim, name or hash: %+v", failed)
+}
+
+type failNextAuditStore struct {
+	store.Store
+	mu       sync.Mutex
+	failNext bool
+}
+
+func (s *failNextAuditStore) AppendDeliveryAudit(ctx context.Context, entry store.DeliveryAudit) error {
+	s.mu.Lock()
+	fail := s.failNext
+	s.failNext = false
+	s.mu.Unlock()
+	if fail {
+		return errors.New("test audit failure")
+	}
+	return s.Store.AppendDeliveryAudit(ctx, entry)
+}
+
+func TestBundleAuditFailureFailsClosed(t *testing.T) {
+	registry := &failNextAuditStore{Store: memstore.New(), failNext: true}
+	environment := newBundleEnvironment(t, bundleOptions{store: registry, maxConcurrent: 1})
+	data := contractBundle(t, "01-minimal")
+	version := environment.addVersion(t, testIssuer, testTenant, "org/audit-failure", domain.VersionApproved, data)
+	token := environment.token(t, "appa", nil)
+	path := bundlePath(version.Name, version.Hash)
+
+	failed := environment.request(context.Background(), http.MethodGet, "appa", path, token)
+	if failed.Code != http.StatusInternalServerError || failed.Body.Len() != 0 || failed.Header().Get("Content-Type") == "application/gzip" {
+		t.Fatalf(
+			"audit failure response = status %d, body length %d, Content-Type %q; want 500, zero and non-gzip",
+			failed.Code, failed.Body.Len(), failed.Header().Get("Content-Type"),
+		)
+	}
+
+	served := environment.request(context.Background(), http.MethodGet, "appa", path, token)
+	requireBundleOK(t, served)
+	if !bytes.Equal(served.Body.Bytes(), data) {
+		t.Fatal("request after audit failure did not serve the verified bundle")
+	}
+	audits, err := registry.DeliveryAudits(context.Background(), testIssuer)
+	if err != nil || len(audits) != 1 || audits[0].Outcome != "ok" {
+		t.Fatalf("delivery audits = %+v, %v; want only the later request's ok row", audits, err)
 	}
 }

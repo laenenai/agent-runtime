@@ -81,29 +81,42 @@ func (s *Service) BundleHandler(host *vhost.Host, blobs blob.Store, maxConcurren
 				}
 			}()
 			if status == http.StatusOK {
+				// Delivery is fail-closed on its mandatory ok audit. This append
+				// finishes before any success header or bundle byte is written.
+				audit.Outcome = outcome
+				auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(ctx), bundleAuditTimeout)
+				auditErr := s.store.AppendDeliveryAudit(auditCtx, audit)
+				cancelAudit()
+				if auditErr != nil {
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
 				timeout := s.bundleWriteTimeout
 				if timeout == 0 {
 					timeout = bundleWriteTimeout
 				}
 				deadlineErr := http.NewResponseController(w).SetWriteDeadline(s.now().Add(timeout))
 				if deadlineErr != nil && !errors.Is(deadlineErr, http.ErrNotSupported) {
-					status, code, outcome = http.StatusInternalServerError, "internal", "write_failed"
-					data, retryHeader = nil, ""
-				} else {
-					w.Header().Set("Content-Type", "application/gzip")
-					w.Header().Set("Cache-Control", "private, immutable")
-					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-					w.Header().Set("ETag", `"`+etag+`"`)
-					w.WriteHeader(status)
-					if _, err := w.Write(data); err != nil {
-						outcome = "write_failed"
-					}
-					audit.Outcome = outcome
-					auditCtx, cancelAudit := context.WithTimeout(context.WithoutCancel(ctx), bundleAuditTimeout)
-					defer cancelAudit()
-					_ = s.store.AppendDeliveryAudit(auditCtx, audit)
+					vhost.WriteJSONError(w, http.StatusInternalServerError, "internal")
 					return
 				}
+				w.Header().Set("Content-Type", "application/gzip")
+				w.Header().Set("Cache-Control", "private, immutable")
+				w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+				w.Header().Set("ETag", `"`+etag+`"`)
+				w.WriteHeader(status)
+				if _, err := w.Write(data); err != nil {
+					// The delivery was already audited ok. Record the subsequent
+					// write failure best-effort, without masking the original delivery.
+					failedAudit := audit
+					failedAudit.Outcome = "write_failed"
+					failedCtx, cancelFailed := context.WithTimeout(context.WithoutCancel(ctx), bundleAuditTimeout)
+					_ = s.store.AppendDeliveryAudit(failedCtx, failedAudit)
+					cancelFailed()
+				}
+				return
 			}
 			audit.Outcome = outcome
 			// A client cancellation does not cancel the mandatory delivery audit.
