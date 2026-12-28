@@ -15,14 +15,18 @@ func unauthenticatedError() error {
 
 func rateLimitedError(retryAfter time.Duration) error {
 	err := withDomainDetail(connect.CodeResourceExhausted, "rate_limited", "the call was rate limited")
+	if connectErr := new(connect.Error); errors.As(err, &connectErr) {
+		connectErr.Meta().Set("Retry-After", retryAfterSeconds(retryAfter))
+	}
+	return err
+}
+
+func retryAfterSeconds(retryAfter time.Duration) string {
 	seconds := int64((retryAfter + time.Second - 1) / time.Second)
 	if seconds < 1 {
 		seconds = 1
 	}
-	if connectErr := new(connect.Error); errors.As(err, &connectErr) {
-		connectErr.Meta().Set("Retry-After", strconv.FormatInt(seconds, 10))
-	}
-	return err
+	return strconv.FormatInt(seconds, 10)
 }
 
 func invalidArgumentError(violations []*appv1.ValidationViolation) error {
