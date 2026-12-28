@@ -61,7 +61,7 @@ func create(t *testing.T, f fixture, iss domain.Issuer, tenant domain.Tenant, na
 
 func approve(t *testing.T, f fixture, iss domain.Issuer, tenant domain.Tenant, name domain.QualifiedName, hash domain.SkillHash, at time.Time) domain.Version {
 	t.Helper()
-	version, err := f.s.Approve(f.ctx, iss, tenant, name, hash, basePolicy, "approver", at)
+	version, err := f.s.Approve(f.ctx, iss, tenant, name, hash, basePolicy, "approver", at, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +415,7 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 			tenant domain.Tenant
 			name   domain.QualifiedName
 		}{{"", "org/x"}, {tenantA, "platform/x"}} {
-			if _, err := f.s.Approve(f.ctx, issuerA, m.tenant, m.name, hash1, basePolicy, "admin", start); err == nil || errors.Is(err, store.ErrNotFound) {
+			if _, err := f.s.Approve(f.ctx, issuerA, m.tenant, m.name, hash1, basePolicy, "admin", start, false); err == nil || errors.Is(err, store.ErrNotFound) {
 				t.Errorf("Approve(%q, %q) tenant mismatch error = %v", m.tenant, m.name, err)
 			}
 			if _, err := f.s.Reject(f.ctx, issuerA, m.tenant, m.name, hash1, "admin", start); err == nil || errors.Is(err, store.ErrNotFound) {
@@ -479,7 +479,7 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 		create(t, f, issuerA, tenantA, "org/x", hash1, start)
 		if _, err := f.s.Approve(f.ctx, issuerA, tenantA, "org/x", hash1, domain.Policy{
 			MaxClassification: domain.Label{Level: domain.LevelInternal}, RequiresLocalModel: true,
-		}, "admin", start); err != nil {
+		}, "admin", start, false); err != nil {
 			t.Fatal(err)
 		}
 		cases := []struct {
@@ -642,6 +642,30 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 			t.Errorf("stop audit seq values = %d, %d", audit[5].Seq, audit[6].Seq)
 		}
 	})
+	t.Run("ApprovalAuditSelfFlag", func(t *testing.T) {
+		f := newFixture(t, newStore)
+		create(t, f, issuerA, tenantA, "org/x", hash1, start)
+		create(t, f, issuerA, tenantA, "org/y", hash1, start)
+		if _, err := f.s.Approve(f.ctx, issuerA, tenantA, "org/x", hash1, basePolicy, "approver", start, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Approve(f.ctx, issuerA, tenantA, "org/y", hash1, basePolicy, "approver", start, false); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := f.s.AdminAudit(f.ctx, issuerA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var self []bool
+		for _, entry := range entries {
+			if entry.Action == "approve" {
+				self = append(self, entry.SelfApprove)
+			}
+		}
+		if !reflect.DeepEqual(self, []bool{true, false}) {
+			t.Errorf("approval self flags = %v, want [true false]", self)
+		}
+	})
 	t.Run("AdminAuditNamesTenant", func(t *testing.T) {
 		f := newFixture(t, newStore)
 		publishApproved(t, f, issuerA, tenantA, "org/x", hash1, start)
@@ -723,7 +747,7 @@ func assertTransition(t *testing.T, f fixture, publish bool, name domain.Qualifi
 	var err error
 	switch action {
 	case "approve":
-		_, err = f.s.Approve(f.ctx, issuerA, tenantA, name, hash1, basePolicy, "admin", start)
+		_, err = f.s.Approve(f.ctx, issuerA, tenantA, name, hash1, basePolicy, "admin", start, false)
 	case "reject":
 		_, err = f.s.Reject(f.ctx, issuerA, tenantA, name, hash1, "admin", start)
 	case "retire":

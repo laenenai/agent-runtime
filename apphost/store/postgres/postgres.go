@@ -106,7 +106,7 @@ func (s *Store) CreateVersion(ctx context.Context, input store.NewVersion) (doma
 		if err == nil {
 			created = true
 			result = versionFromDB(row)
-			return insertAdminAudit(ctx, q, input.Issuer, input.Tenant, publishedAt, input.PublishedBy, "publish", input.Name, input.Hash, "", nil)
+			return insertAdminAudit(ctx, q, input.Issuer, input.Tenant, publishedAt, input.PublishedBy, "publish", input.Name, input.Hash, "", nil, false)
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return unavailable("create version")
@@ -145,7 +145,7 @@ func (s *Store) ListVersions(ctx context.Context, iss domain.Issuer, ten domain.
 }
 
 // Approve applies a policy to a pending version and writes its audit row.
-func (s *Store) Approve(ctx context.Context, iss domain.Issuer, ten domain.Tenant, name domain.QualifiedName, hash domain.SkillHash, policy domain.Policy, by string, at time.Time) (domain.Version, error) {
+func (s *Store) Approve(ctx context.Context, iss domain.Issuer, ten domain.Tenant, name domain.QualifiedName, hash domain.SkillHash, policy domain.Policy, by string, at time.Time, selfApprove bool) (domain.Version, error) {
 	if err := domain.ValidateTenantFor(name, ten); err != nil {
 		return domain.Version{}, errValidation
 	}
@@ -177,7 +177,7 @@ func (s *Store) Approve(ctx context.Context, iss domain.Issuer, ten domain.Tenan
 			return decisionError(ctx, q, iss, ten, name, hash, "approve version", err)
 		}
 		result = versionFromDB(row)
-		return insertAdminAudit(ctx, q, iss, ten, at, by, "approve", name, hash, "", nil)
+		return insertAdminAudit(ctx, q, iss, ten, at, by, "approve", name, hash, "", nil, selfApprove)
 	})
 	if err != nil {
 		return domain.Version{}, err
@@ -201,7 +201,7 @@ func (s *Store) Reject(ctx context.Context, iss domain.Issuer, ten domain.Tenant
 			return decisionError(ctx, q, iss, ten, name, hash, "reject version", err)
 		}
 		result = versionFromDB(row)
-		return insertAdminAudit(ctx, q, iss, ten, at, by, "reject", name, hash, "", nil)
+		return insertAdminAudit(ctx, q, iss, ten, at, by, "reject", name, hash, "", nil, false)
 	})
 	if err != nil {
 		return domain.Version{}, err
@@ -225,7 +225,7 @@ func (s *Store) Retire(ctx context.Context, iss domain.Issuer, ten domain.Tenant
 			return decisionError(ctx, q, iss, ten, name, hash, "retire version", err)
 		}
 		result = versionFromDB(row)
-		return insertAdminAudit(ctx, q, iss, ten, at, by, "retire", name, hash, "", nil)
+		return insertAdminAudit(ctx, q, iss, ten, at, by, "retire", name, hash, "", nil, false)
 	})
 	if err != nil {
 		return domain.Version{}, err
@@ -253,7 +253,7 @@ func (s *Store) ApplyStop(ctx context.Context, iss domain.Issuer, ten domain.Ten
 		}
 		result = stopFromDB(row)
 		seq := row.Seq
-		return insertAdminAudit(ctx, q, iss, ten, decided, request.By, row.Action, request.Target.Name, request.Target.Hash, "", &seq)
+		return insertAdminAudit(ctx, q, iss, ten, decided, request.By, row.Action, request.Target.Name, request.Target.Hash, "", &seq, false)
 	})
 	if err != nil {
 		return domain.Stop{}, err
@@ -287,7 +287,7 @@ func (s *Store) EnrollPublisherKey(ctx context.Context, iss domain.Issuer, pub e
 		}); err != nil {
 			return unavailable("enroll publisher key")
 		}
-		return insertAdminAudit(ctx, q, iss, "", at, by, "key_enroll", "", "", id, nil)
+		return insertAdminAudit(ctx, q, iss, "", at, by, "key_enroll", "", "", id, nil, false)
 	})
 	if err != nil {
 		return "", err
@@ -304,7 +304,7 @@ func (s *Store) RevokePublisherKey(ctx context.Context, iss domain.Issuer, id do
 		}); err != nil {
 			return versionQueryError("revoke publisher key", err)
 		}
-		return insertAdminAudit(ctx, q, iss, "", at, by, "key_revoke", "", "", id, nil)
+		return insertAdminAudit(ctx, q, iss, "", at, by, "key_revoke", "", "", id, nil, false)
 	})
 }
 
@@ -450,7 +450,7 @@ func (s *Store) AdminAudit(ctx context.Context, iss domain.Issuer) ([]store.Admi
 			ID: row.ID, Issuer: domain.Issuer(row.Issuer), Tenant: domain.Tenant(row.Tenant),
 			At: domain.CanonicalTime(row.At.Time), Admin: row.Admin, Action: row.Action,
 			SkillName: domain.QualifiedName(row.SkillName), SkillHash: domain.SkillHash(row.SkillHash),
-			KeyID: domain.PublisherKeyID(row.KeyID), Seq: seq,
+			KeyID: domain.PublisherKeyID(row.KeyID), Seq: seq, SelfApprove: row.SelfApprove,
 		}
 	}
 	return result, nil
@@ -498,10 +498,10 @@ func (s *Store) withTx(ctx context.Context, operation string, fn func(context.Co
 	return nil
 }
 
-func insertAdminAudit(ctx context.Context, q *db.Queries, iss domain.Issuer, ten domain.Tenant, at time.Time, admin, action string, name domain.QualifiedName, hash domain.SkillHash, keyID domain.PublisherKeyID, seq *int64) error {
+func insertAdminAudit(ctx context.Context, q *db.Queries, iss domain.Issuer, ten domain.Tenant, at time.Time, admin, action string, name domain.QualifiedName, hash domain.SkillHash, keyID domain.PublisherKeyID, seq *int64, selfApprove bool) error {
 	if err := q.InsertAdminAudit(ctx, db.InsertAdminAuditParams{
 		Issuer: string(iss), Tenant: string(ten), At: timestamp(at), Admin: admin, Action: action,
-		SkillName: string(name), SkillHash: string(hash), KeyID: string(keyID), Seq: seq,
+		SkillName: string(name), SkillHash: string(hash), KeyID: string(keyID), Seq: seq, SelfApprove: selfApprove,
 	}); err != nil {
 		return unavailable("write admin audit")
 	}

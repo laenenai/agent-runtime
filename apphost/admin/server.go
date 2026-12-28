@@ -22,22 +22,24 @@ import (
 // Config supplies the authenticated administrators, hosted apps and ports used
 // by the administrative API.
 type Config struct {
-	Admins []config.Admin
-	Apps   []config.App
-	Store  store.Store
-	Blobs  blob.Store
-	Logger *slog.Logger
-	Now    func() time.Time
+	Admins           []config.Admin
+	Apps             []config.App
+	Store            store.Store
+	Blobs            blob.Store
+	Logger           *slog.Logger
+	Now              func() time.Time
+	AllowSelfApprove bool
 }
 
 // Server is an administrative HTTP handler.
 type Server struct {
-	admins  []config.Admin
-	issuers map[string]domain.Issuer
-	store   store.Store
-	blobs   blob.Store
-	logger  *slog.Logger
-	now     func() time.Time
+	admins           []config.Admin
+	issuers          map[string]domain.Issuer
+	store            store.Store
+	blobs            blob.Store
+	logger           *slog.Logger
+	now              func() time.Time
+	allowSelfApprove bool
 }
 
 // NewServer validates the app issuers once, at the configuration boundary.
@@ -61,7 +63,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	return &Server{
 		admins: cfg.Admins, issuers: issuers, store: cfg.Store, blobs: cfg.Blobs,
-		logger: cfg.Logger, now: cfg.Now,
+		logger: cfg.Logger, now: cfg.Now, allowSelfApprove: cfg.AllowSelfApprove,
 	}, nil
 }
 

@@ -34,6 +34,7 @@ var flagSpecs = []flagSpec{
 	{name: "page-token-key-file", env: "APPHOST_PAGE_TOKEN_KEY_FILE", envValue: "env-page.key", flagValue: "flag-page.key", get: func(s *config.Settings) string { return s.PageTokenKeyFile }},
 	{name: "max-concurrent-bundles", env: "APPHOST_MAX_CONCURRENT_BUNDLES", def: "8", envValue: "9", flagValue: "10", get: func(s *config.Settings) string { return strconv.Itoa(s.MaxConcurrentBundles) }},
 	{name: "production", env: "APPHOST_PRODUCTION", def: "false", envValue: "true", flagValue: "false", get: func(s *config.Settings) string { return strconv.FormatBool(s.Production) }},
+	{name: "allow-self-approve", env: "APPHOST_ALLOW_SELF_APPROVE", def: "false", envValue: "true", flagValue: "false", get: func(s *config.Settings) string { return strconv.FormatBool(s.AllowSelfApprove) }},
 	{name: "log-level", env: "APPHOST_LOG_LEVEL", def: "info", envValue: "debug", flagValue: "warn", get: func(s *config.Settings) string { return s.LogLevel }},
 }
 
@@ -53,8 +54,8 @@ func unsetEnv(t *testing.T, key string) {
 }
 
 func TestEveryFlagHasEnv(t *testing.T) {
-	if len(flagSpecs) != 18 {
-		t.Fatalf("specification table has %d entries, want exactly 18", len(flagSpecs))
+	if len(flagSpecs) != 19 {
+		t.Fatalf("specification table has %d entries, want exactly 19", len(flagSpecs))
 	}
 	for _, spec := range flagSpecs {
 		unsetEnv(t, spec.env)
@@ -64,7 +65,7 @@ func TestEveryFlagHasEnv(t *testing.T) {
 	got := map[string]bool{}
 	fs.VisitAll(func(flag *pflag.Flag) { got[flag.Name] = true })
 	if len(got) != len(flagSpecs) {
-		t.Errorf("registered flags = %v, want exactly the 18 flag/env pairs", got)
+		t.Errorf("registered flags = %v, want exactly the 19 flag/env pairs", got)
 	}
 	for _, spec := range flagSpecs {
 		if spec.env == "" {
@@ -106,8 +107,8 @@ func TestFlagOverridesEnvOverridesDefault(t *testing.T) {
 				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 				settings := config.Bind(fs)
 				args := []string{"--" + spec.name, spec.flagValue}
-				if spec.name == "production" {
-					args = []string{"--production=" + spec.flagValue}
+				if spec.name == "production" || spec.name == "allow-self-approve" {
+					args = []string{"--" + spec.name + "=" + spec.flagValue}
 				}
 				if err := fs.Parse(args); err != nil {
 					t.Fatal(err)

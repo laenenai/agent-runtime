@@ -1,9 +1,9 @@
 -- name: InsertAdminAudit :exec
 INSERT INTO apphost_admin_audit (
-  issuer, tenant, at, admin, action, skill_name, skill_hash, key_id, seq
+  issuer, tenant, at, admin, action, skill_name, skill_hash, key_id, seq, self_approve
 ) VALUES (
   sqlc.arg(issuer), sqlc.arg(tenant), sqlc.arg(at), sqlc.arg(admin), sqlc.arg(action),
-  sqlc.arg(skill_name), sqlc.arg(skill_hash), sqlc.arg(key_id), sqlc.arg(seq)
+  sqlc.arg(skill_name), sqlc.arg(skill_hash), sqlc.arg(key_id), sqlc.arg(seq), sqlc.arg(self_approve)
 );
 
 -- name: AdminAudit :many

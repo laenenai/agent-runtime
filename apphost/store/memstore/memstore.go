@@ -118,7 +118,7 @@ func (s *Store) ListVersions(_ context.Context, iss domain.Issuer, ten domain.Te
 }
 
 // Approve applies an immutable policy to a pending version.
-func (s *Store) Approve(_ context.Context, iss domain.Issuer, ten domain.Tenant, name domain.QualifiedName, hash domain.SkillHash, policy domain.Policy, by string, at time.Time) (domain.Version, error) {
+func (s *Store) Approve(_ context.Context, iss domain.Issuer, ten domain.Tenant, name domain.QualifiedName, hash domain.SkillHash, policy domain.Policy, by string, at time.Time, selfApprove bool) (domain.Version, error) {
 	if err := domain.ValidateTenantFor(name, ten); err != nil {
 		return domain.Version{}, errValidation
 	}
@@ -139,6 +139,11 @@ func (s *Store) Approve(_ context.Context, iss domain.Issuer, ten domain.Tenant,
 	version.DecidedBy, version.DecidedAt = by, domain.CanonicalTime(at)
 	s.versions[key] = version
 	s.appendAdminAudit(iss, ten, at, by, "approve", name, hash, "", 0)
+	if selfApprove {
+		entries := s.adminAudits[iss]
+		entries[len(entries)-1].SelfApprove = true
+		s.adminAudits[iss] = entries
+	}
 	return cloneVersion(version), nil
 }
 

@@ -46,7 +46,7 @@ func TestMigrationsApplyForwardOnFreshDatabase(t *testing.T) {
 	if err := s.Migrate(t.Context()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	assertMigrationVersion(t, s, 2)
+	assertMigrationVersion(t, s, 3)
 	for _, table := range []string{
 		"apphost_skills", "apphost_skill_versions", "apphost_publisher_keys",
 		"apphost_stops", "apphost_admin_audit", "apphost_delivery_audit",
@@ -66,7 +66,7 @@ func TestMigrateTwiceIsNoop(t *testing.T) {
 	if err := s.Migrate(t.Context()); err != nil {
 		t.Fatalf("second Migrate: %v", err)
 	}
-	assertMigrationVersion(t, s, 2)
+	assertMigrationVersion(t, s, 3)
 }
 
 func TestMigrateConcurrent(t *testing.T) {
@@ -82,7 +82,7 @@ func TestMigrateConcurrent(t *testing.T) {
 			t.Errorf("concurrent Migrate: %v", err)
 		}
 	}
-	assertMigrationVersion(t, s, 2)
+	assertMigrationVersion(t, s, 3)
 }
 
 func TestEveryQueryFiltersByIssuer(t *testing.T) {
@@ -124,7 +124,7 @@ func TestEveryQueryFiltersByIssuer(t *testing.T) {
 func TestSearchUsesGinIndex(t *testing.T) {
 	s := openTestStore(t, true)
 	createTestVersion(t, s)
-	if _, err := s.Approve(t.Context(), testIssuer, testTenant, testName, testHash, testPolicy, "approver", testTime); err != nil {
+	if _, err := s.Approve(t.Context(), testIssuer, testTenant, testName, testHash, testPolicy, "approver", testTime, false); err != nil {
 		t.Fatalf("Approve: %v", err)
 	}
 	if _, err := s.pool.Exec(t.Context(), `

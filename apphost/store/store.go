@@ -73,16 +73,17 @@ type ScoredVersion struct {
 
 // AdminAuditEntry records one registry admin mutation.
 type AdminAuditEntry struct {
-	ID        int64
-	Issuer    domain.Issuer
-	Tenant    domain.Tenant
-	At        time.Time
-	Admin     string
-	Action    string
-	SkillName domain.QualifiedName
-	SkillHash domain.SkillHash
-	KeyID     domain.PublisherKeyID
-	Seq       int64
+	ID          int64
+	Issuer      domain.Issuer
+	Tenant      domain.Tenant
+	At          time.Time
+	Admin       string
+	Action      string
+	SkillName   domain.QualifiedName
+	SkillHash   domain.SkillHash
+	KeyID       domain.PublisherKeyID
+	Seq         int64
+	SelfApprove bool
 }
 
 // DeliveryAudit is one delivery decision; no field can carry search text.
@@ -109,7 +110,7 @@ type Store interface {
 	CreateVersion(context.Context, NewVersion) (domain.Version, bool, error)
 	GetVersion(context.Context, domain.Issuer, domain.Tenant, domain.QualifiedName, domain.SkillHash) (domain.Version, error)
 	ListVersions(context.Context, domain.Issuer, domain.Tenant, domain.QualifiedName) ([]domain.Version, error)
-	Approve(context.Context, domain.Issuer, domain.Tenant, domain.QualifiedName, domain.SkillHash, domain.Policy, string, time.Time) (domain.Version, error)
+	Approve(context.Context, domain.Issuer, domain.Tenant, domain.QualifiedName, domain.SkillHash, domain.Policy, string, time.Time, bool) (domain.Version, error)
 	Reject(context.Context, domain.Issuer, domain.Tenant, domain.QualifiedName, domain.SkillHash, string, time.Time) (domain.Version, error)
 	Retire(context.Context, domain.Issuer, domain.Tenant, domain.QualifiedName, domain.SkillHash, string, time.Time) (domain.Version, error)
 	ApplyStop(context.Context, domain.Issuer, domain.Tenant, StopRequest) (domain.Stop, error)

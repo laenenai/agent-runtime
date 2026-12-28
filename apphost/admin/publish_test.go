@@ -332,6 +332,7 @@ func approveVersion(t *testing.T, f *publishFixture, hash domain.SkillHash, poli
 
 func TestPublishIgnoresFrontMatterPolicy(t *testing.T) {
 	f := newPublishFixture(t)
+	approver := addSecondApprover(t, f)
 	directory := t.TempDir()
 	original, err := os.ReadFile(filepath.Join("..", "..", "docs", "contracts", "app-runtime-v1", "fixtures", "01-minimal", "SKILL.md"))
 	if err != nil {
@@ -355,7 +356,7 @@ func TestPublishIgnoresFrontMatterPolicy(t *testing.T) {
 	if version.Policy != nil {
 		t.Fatalf("policy came from front matter or publish: %+v", version.Policy)
 	}
-	approved := approveVersion(t, f, hash, publicPolicy())
+	approved := approveVersionAs(t, f, approver, hash)
 	if approved.status != http.StatusOK {
 		t.Fatalf("approve = %d %q", approved.status, approved.body)
 	}
@@ -384,6 +385,7 @@ func seedPendingVersion(t *testing.T, f *publishFixture, name domain.QualifiedNa
 
 func TestAuditRowsWritten(t *testing.T) {
 	f := newPublishFixture(t)
+	approver := addSecondApprover(t, f)
 	handler := f.handler(t)
 	for index, name := range []domain.QualifiedName{"org/audit-one", "org/audit-two"} {
 		meta, hash := f.signedMetaForBundle(t, name, tenantA, minimalBundle(t))
@@ -393,7 +395,7 @@ func TestAuditRowsWritten(t *testing.T) {
 		}
 		locator := testLocator{App: "hdm", Tenant: string(tenantA), Name: string(name), Hash: string(hash)}
 		if index == 0 {
-			if response := postJSON(t, handler, f.certificate, approveEndpoint, testApproveRequest{testLocator: locator, Policy: publicPolicy()}); response.status != http.StatusOK {
+			if response := postJSON(t, handler, approver, approveEndpoint, testApproveRequest{testLocator: locator, Policy: publicPolicy()}); response.status != http.StatusOK {
 				t.Fatalf("approve = %d %q", response.status, response.body)
 			}
 			if response := postJSON(t, handler, f.certificate, retireEndpoint, locator); response.status != http.StatusOK {
@@ -424,10 +426,13 @@ func TestAuditRowsWritten(t *testing.T) {
 	}
 	var actions []string
 	for _, entry := range entries {
-		if entry.Admin != "alice" {
+		if entry.Admin != "alice" && entry.Admin != "approver" {
 			continue
 		}
 		actions = append(actions, entry.Action)
+		if entry.Action == "approve" && (entry.Admin != "approver" || entry.SelfApprove) {
+			t.Errorf("second-admin approval audit = %+v, want approver and self=false", entry)
+		}
 		if keyAction := strings.HasPrefix(entry.Action, "key_"); keyAction && entry.Tenant != "" {
 			t.Errorf("%s audit tenant = %q, want empty", entry.Action, entry.Tenant)
 		} else if !keyAction && entry.Tenant != tenantA {
