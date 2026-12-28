@@ -33,6 +33,7 @@ var flagSpecs = []flagSpec{
 	{name: "s3-credentials-file", env: "APPHOST_S3_CREDENTIALS_FILE", envValue: "env-s3.json", flagValue: "flag-s3.json", get: func(s *config.Settings) string { return s.S3CredentialsFile }},
 	{name: "page-token-key-file", env: "APPHOST_PAGE_TOKEN_KEY_FILE", envValue: "env-page.key", flagValue: "flag-page.key", get: func(s *config.Settings) string { return s.PageTokenKeyFile }},
 	{name: "max-concurrent-bundles", env: "APPHOST_MAX_CONCURRENT_BUNDLES", def: "8", envValue: "9", flagValue: "10", get: func(s *config.Settings) string { return strconv.Itoa(s.MaxConcurrentBundles) }},
+	{name: "ratelimit-max-keys", env: "APPHOST_RATELIMIT_MAX_KEYS", def: "100000", envValue: "100001", flagValue: "100002", get: func(s *config.Settings) string { return strconv.Itoa(s.RateLimitMaxKeys) }},
 	{name: "production", env: "APPHOST_PRODUCTION", def: "false", envValue: "true", flagValue: "false", get: func(s *config.Settings) string { return strconv.FormatBool(s.Production) }},
 	{name: "allow-self-approve", env: "APPHOST_ALLOW_SELF_APPROVE", def: "false", envValue: "true", flagValue: "false", get: func(s *config.Settings) string { return strconv.FormatBool(s.AllowSelfApprove) }},
 	{name: "log-level", env: "APPHOST_LOG_LEVEL", def: "info", envValue: "debug", flagValue: "warn", get: func(s *config.Settings) string { return s.LogLevel }},
@@ -54,8 +55,8 @@ func unsetEnv(t *testing.T, key string) {
 }
 
 func TestEveryFlagHasEnv(t *testing.T) {
-	if len(flagSpecs) != 19 {
-		t.Fatalf("specification table has %d entries, want exactly 19", len(flagSpecs))
+	if len(flagSpecs) != 20 {
+		t.Fatalf("specification table has %d entries, want exactly 20", len(flagSpecs))
 	}
 	for _, spec := range flagSpecs {
 		unsetEnv(t, spec.env)
@@ -65,7 +66,7 @@ func TestEveryFlagHasEnv(t *testing.T) {
 	got := map[string]bool{}
 	fs.VisitAll(func(flag *pflag.Flag) { got[flag.Name] = true })
 	if len(got) != len(flagSpecs) {
-		t.Errorf("registered flags = %v, want exactly the 19 flag/env pairs", got)
+		t.Errorf("registered flags = %v, want exactly the 20 flag/env pairs", got)
 	}
 	for _, spec := range flagSpecs {
 		if spec.env == "" {
@@ -124,7 +125,7 @@ func TestFlagOverridesEnvOverridesDefault(t *testing.T) {
 func TestConfigValidate(t *testing.T) {
 	valid := config.Settings{
 		AppsFile: "apps.yaml", AdminsFile: "admins.yaml", BlobBackend: "s3",
-		MaxConcurrentBundles: 8,
+		MaxConcurrentBundles: 8, RateLimitMaxKeys: 100000,
 	}
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid lab settings: %v", err)
@@ -145,6 +146,8 @@ func TestConfigValidate(t *testing.T) {
 		{name: "admins file required", mutate: func(s *config.Settings) { s.AdminsFile = "" }},
 		{name: "blob backend", mutate: func(s *config.Settings) { s.BlobBackend = "disk" }},
 		{name: "positive bundle concurrency", mutate: func(s *config.Settings) { s.MaxConcurrentBundles = 0 }},
+		{name: "positive rate-limit key cap", mutate: func(s *config.Settings) { s.RateLimitMaxKeys = 0 }},
+		{name: "positive rate-limit key cap below one", mutate: func(s *config.Settings) { s.RateLimitMaxKeys = -1 }},
 		{name: "production s3 only", mutate: func(s *config.Settings) {
 			s.Production = true
 			s.BlobBackend = "fs"
@@ -171,6 +174,29 @@ func TestConfigValidate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			settings := valid
 			tc.mutate(&settings)
+			if err := settings.Validate(); !errors.Is(err, config.ErrInvalidConfig) {
+				t.Errorf("Validate() error = %v, want ErrInvalidConfig", err)
+			}
+		})
+	}
+}
+
+// A rate-limit key cap that is not a positive integer stops start-up
+// (lead's spec, R1 T7 review): 0 and -1 are refused by Validate, and a value
+// that is not an integer at all is a bind error, which Validate also
+// reports as ErrInvalidConfig.
+func TestRateLimitMaxKeysRefusesInvalidValues(t *testing.T) {
+	for _, value := range []string{"0", "-1", "abc"} {
+		t.Run("APPHOST_RATELIMIT_MAX_KEYS="+value, func(t *testing.T) {
+			unsetEnv(t, "APPHOST_RATELIMIT_MAX_KEYS")
+			t.Setenv("APPHOST_RATELIMIT_MAX_KEYS", value)
+			t.Setenv("APPHOST_APPS_FILE", "apps.yaml")
+			t.Setenv("APPHOST_ADMINS_FILE", "admins.yaml")
+			fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			settings := config.Bind(fs)
+			if err := fs.Parse(nil); err != nil {
+				t.Fatal(err)
+			}
 			if err := settings.Validate(); !errors.Is(err, config.ErrInvalidConfig) {
 				t.Errorf("Validate() error = %v, want ErrInvalidConfig", err)
 			}

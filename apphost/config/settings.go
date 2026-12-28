@@ -29,6 +29,7 @@ type Settings struct {
 	S3CredentialsFile                 string
 	PageTokenKeyFile                  string
 	MaxConcurrentBundles              int
+	RateLimitMaxKeys                  int
 	Production                        bool
 	AllowSelfApprove                  bool
 	LogLevel                          string
@@ -36,7 +37,7 @@ type Settings struct {
 	bindErr error
 }
 
-// Bind registers apphost's exact 19 settings flags. Each flag's default comes
+// Bind registers apphost's exact 20 settings flags. Each flag's default comes
 // from its APPHOST_* environment variable, falling back to the built-in value.
 func Bind(flags *pflag.FlagSet) *Settings {
 	settings := &Settings{}
@@ -87,6 +88,17 @@ func Bind(flags *pflag.FlagSet) *Settings {
 	}
 	flags.IntVar(&settings.MaxConcurrentBundles, "max-concurrent-bundles", settings.MaxConcurrentBundles, "maximum concurrent bundle responses")
 
+	settings.RateLimitMaxKeys = 100000
+	if raw, ok := os.LookupEnv("APPHOST_RATELIMIT_MAX_KEYS"); ok {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			settings.rememberBindError("APPHOST_RATELIMIT_MAX_KEYS must be an integer")
+		} else {
+			settings.RateLimitMaxKeys = parsed
+		}
+	}
+	flags.IntVar(&settings.RateLimitMaxKeys, "ratelimit-max-keys", settings.RateLimitMaxKeys, "maximum live rate-limit buckets before the limiter fails closed")
+
 	settings.Production = false
 	if raw, ok := os.LookupEnv("APPHOST_PRODUCTION"); ok {
 		parsed, err := strconv.ParseBool(raw)
@@ -128,6 +140,9 @@ func (s *Settings) Validate() error {
 	}
 	if s.MaxConcurrentBundles <= 0 {
 		return invalidField("max_concurrent_bundles", "must be positive")
+	}
+	if s.RateLimitMaxKeys < 1 {
+		return invalidField("ratelimit_max_keys", "must be positive")
 	}
 	if s.BlobBackend != "s3" && s.BlobBackend != "fs" {
 		return invalidField("blob_backend", "must be s3 or fs")

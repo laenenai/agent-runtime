@@ -419,3 +419,194 @@ func TestAllowRefusesInvalidKey(t *testing.T) {
 		t.Fatal("a valid key was refused; want invalid keys to leave the buckets untouched")
 	}
 }
+
+// TestLimiterForgetsExpiredBuckets proves the limiter's memory is bounded by
+// the live window: a bucket whose events have all expired is deleted rather
+// than kept as an empty key, and a bucket no call will ever look up again —
+// the run bucket of a finished run, keyed by its mjti — is forgotten by the
+// amortised sweep, which continues across calls until a pass is done.
+func TestLimiterForgetsExpiredBuckets(t *testing.T) {
+	t.Parallel()
+
+	now, advance := newClock(testStart)
+	limiter := ratelimit.New(ratelimit.Defaults, now)
+
+	// One hundred runs, each with its own four buckets, so four hundred
+	// stale keys have to be forgotten.
+	for i := 0; i < 100; i++ {
+		suffix := fmt.Sprintf("-%d", i)
+		key := runKey(testApp, "dep"+suffix, "ten"+suffix, "thr"+suffix, "run"+suffix)
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
+			t.Fatalf("run %d's call was refused", i)
+		}
+	}
+	advance(ratelimit.Window + time.Second)
+
+	// Enough calls with one fresh key to let the sweep finish its pass
+	// over the four hundred stale keys, SweepBatch at a time.
+	fresh := runKey(testApp, "dep-fresh", "ten-fresh", "thr-fresh", "run-fresh")
+	for i := 0; i < 16; i++ {
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, fresh); !ok {
+			t.Fatalf("fresh call %d was refused", i)
+		}
+	}
+	if got := ratelimit.LiveKeys(limiter); got != 4 {
+		t.Fatalf("the limiter holds %d live keys; want only the fresh call's four buckets", got)
+	}
+
+	// A refused call leaves no empty key behind. New runs on the fresh
+	// thread each need exactly one new bucket while admitted, and the
+	// first one the thread limit refuses must leave its run bucket absent.
+	filled := false
+	for i := 0; i < 80 && !filled; i++ {
+		key := runKey(testApp, "dep-fresh", "ten-fresh", "thr-fresh", fmt.Sprintf("filler-%d", i))
+		before := ratelimit.LiveKeys(limiter)
+		ok, _ := limiter.Allow(ratelimit.ScopeStatus, key)
+		after := ratelimit.LiveKeys(limiter)
+		switch {
+		case ok && after != before+1:
+			t.Fatalf("an admitted call created %d new keys; want exactly its one new run bucket", after-before)
+		case !ok && after != before:
+			t.Fatalf("the refused call left %d new key(s) behind; want none", after-before)
+		case !ok:
+			filled = true
+		}
+	}
+	if !filled {
+		t.Fatal("the fresh thread bucket never filled; the refusal case was never exercised")
+	}
+}
+
+// TestLimiterCapRefusesNewKeysFailClosed proves the live-key cap fails
+// closed, all-or-nothing: a call whose new buckets would not all fit is
+// refused whole — nothing created, nothing recorded, no existing key evicted
+// or reset — while a call needing exactly the room left is still admitted.
+func TestLimiterCapRefusesNewKeysFailClosed(t *testing.T) {
+	t.Run("a call that does not fit is refused whole", func(t *testing.T) {
+		t.Parallel()
+		now, _ := newClock(testStart)
+		limiter := ratelimit.NewBounded(ratelimit.Defaults, now, 8)
+
+		callA := runKey(testApp, "dep-a", "ten-a", "thr-a", "run-a")
+		callB := runKey(testApp, "dep-b", "ten-b", "thr-b", "run-b")
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); !ok {
+			t.Fatal("call A was refused")
+		}
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callB); !ok {
+			t.Fatal("call B was refused")
+		}
+		if got := ratelimit.LiveKeys(limiter); got != 8 {
+			t.Fatalf("live keys = %d; want two calls' 8 buckets", got)
+		}
+
+		callC := runKey(testApp, "dep-c", "ten-c", "thr-c", "run-c")
+		ok, retry := limiter.Allow(ratelimit.ScopeStatus, callC)
+		if ok {
+			t.Fatal("the third call was admitted over the cap")
+		}
+		if retry != ratelimit.Window {
+			t.Fatalf("cap retry = %s; want one window", retry)
+		}
+		if got := limiter.RefusedAtCap(); got != 1 {
+			t.Fatalf("cap refusals = %d; want 1", got)
+		}
+		if got := ratelimit.LiveKeys(limiter); got != 8 {
+			t.Fatalf("the refused call left %d live keys; want 8: it must create no key and record no event", got)
+		}
+
+		// Both existing calls are still admitted, and the cap refusal
+		// reset nothing: A's bucket still counts.
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); !ok {
+			t.Fatal("call A was no longer admitted after the cap refusal")
+		}
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callB); !ok {
+			t.Fatal("call B was no longer admitted after the cap refusal")
+		}
+		for i := 0; i < 28; i++ {
+			if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); !ok {
+				t.Fatalf("call A's %dth call was refused; its bucket should not have been reset", i+3)
+			}
+		}
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); ok {
+			t.Fatal("call A was admitted over its run limit; the cap refusal reset its bucket")
+		}
+		if got := limiter.RefusedAtCap(); got != 1 {
+			t.Fatalf("cap refusals = %d; want 1: A's own refusal is the rate limit's, not the cap's", got)
+		}
+	})
+
+	t.Run("a call needing exactly the room left is admitted at the boundary", func(t *testing.T) {
+		t.Parallel()
+		now, _ := newClock(testStart)
+		limiter := ratelimit.NewBounded(map[ratelimit.Scope]ratelimit.Limits{
+			ratelimit.ScopeStatus: {PerRun: 30, PerThread: 6, PerTenant: 1500, PerRuntime: 6000},
+		}, now, 8)
+
+		for i := 0; i <= 4; i++ {
+			key := runKey(testApp, testDeployment, testTenant, testThread, fmt.Sprintf("run-%d", i))
+			if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
+				t.Fatalf("run-%d's call was refused", i)
+			}
+		}
+		if got := ratelimit.LiveKeys(limiter); got != 8 {
+			t.Fatalf("live keys = %d; want the cap's 8", got)
+		}
+
+		// One new key would exceed the cap: the call is refused whole.
+		over := runKey(testApp, testDeployment, testTenant, testThread, "run-5")
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, over); ok {
+			t.Fatal("the one-key call over the cap was admitted")
+		}
+		if got := limiter.RefusedAtCap(); got != 1 {
+			t.Fatalf("cap refusals = %d; want 1", got)
+		}
+		if got := ratelimit.LiveKeys(limiter); got != 8 {
+			t.Fatalf("live keys = %d; want 8: the refused call created nothing", got)
+		}
+
+		// The refused call recorded no event: the thread bucket holds
+		// five of its six events, so an existing caller still fits.
+		again := runKey(testApp, testDeployment, testTenant, testThread, "run-0")
+		if ok, _ := limiter.Allow(ratelimit.ScopeStatus, again); !ok {
+			t.Fatal("the existing caller was refused; the cap refusal recorded an event or evicted a key")
+		}
+		if got := ratelimit.LiveKeys(limiter); got != 8 {
+			t.Fatalf("live keys = %d; want 8", got)
+		}
+	})
+}
+
+// TestLimiterSweepNeverResetsLiveBucket proves the sweep only removes
+// buckets with no in-window event: a bucket the window has passed is
+// refilled, the sweep completes a full pass over it, and the bucket still
+// refuses at its limit afterwards.
+func TestLimiterSweepNeverResetsLiveBucket(t *testing.T) {
+	t.Parallel()
+
+	now, advance := newClock(testStart)
+	limiter := ratelimit.New(map[ratelimit.Scope]ratelimit.Limits{
+		ratelimit.ScopeStatus: {PerRun: 2, PerThread: 1 << 20, PerTenant: 1 << 20, PerRuntime: 1 << 20},
+	}, now)
+
+	key := runKey(testApp, testDeployment, testTenant, testThread, "run-1")
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
+		t.Fatal("the first call was refused")
+	}
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
+		t.Fatal("the second call was refused")
+	}
+
+	// One window later the bucket starts over, and the sweep's pass (it
+	// starts with the first call after the window) must keep the fresh,
+	// in-window events.
+	advance(ratelimit.Window + time.Second)
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
+		t.Fatal("the call after the window was refused")
+	}
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
+		t.Fatal("the second call after the window was refused")
+	}
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); ok {
+		t.Fatal("the third call after the window was admitted; the sweep reset a live bucket")
+	}
+}
