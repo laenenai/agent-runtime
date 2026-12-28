@@ -67,6 +67,38 @@ func TestCrossAppTokenRefused(t *testing.T) {
 	}
 }
 
+// The audience is bound to the app's configuration (contract §2.5): a token
+// for this app — signed by the app's pinned deployment, carrying the app's
+// own app key, a valid scope, runtime actor and lifetime — is still refused
+// when its aud names anyone else. The verifier compares against the app's
+// configured SkillsAudience and never against the token's own claim, so a
+// correctly signed token for the same app but the wrong audience gets
+// nowhere.
+func TestWrongAudienceRefused(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, ratelimit.Defaults)
+	appA, appB := env.app(t, "appa"), env.app(t, "appb")
+
+	// Another app's real configured audience, an audience no app
+	// configures, and no audience at all.
+	for _, audience := range []string{appB.SkillsAudience, "https://skills.elsewhere.example", ""} {
+		token := env.runtime.Mint(t, appA, "skills.status", func(claims map[string]any) {
+			claims["aud"] = audience
+		})
+		refused(t, env.do(http.MethodPost, hostA, hostA, statusPath, token))
+	}
+	if env.rpc.count() != 0 {
+		t.Fatal("the stub was invoked on a token with a wrong audience")
+	}
+
+	// The same minter with the app's own audience is still accepted, so
+	// the refusals above are the audience's alone.
+	if got := env.do(http.MethodPost, hostA, hostA, statusPath, env.mintedStatus(t, "appa")); got.Code != http.StatusOK {
+		t.Fatalf("appa's own audience: status = %d; want 200", got.Code)
+	}
+}
+
 func TestUnknownDeploymentRefused(t *testing.T) {
 	t.Parallel()
 

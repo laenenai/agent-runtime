@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/laenenai/agent-runtime/apphost/apphosttest"
+	"github.com/laenenai/agent-runtime/apphost/config"
 	"github.com/laenenai/agent-runtime/apphost/ratelimit"
 )
 
@@ -81,6 +83,45 @@ func TestUnknownSNIRefused(t *testing.T) {
 	}
 }
 
+// Defence in depth behind the handshake: ServeHTTP itself refuses a request
+// whose SNI names no configured app. The TLS configuration already refuses
+// an unknown SNI at the handshake, but routing inside the router may never
+// fall back to a configured app either. A Host header naming a real app
+// does not help — the app is fixed by the SNI alone — and neither does a
+// valid token for that app: an unknown SNI reaches no handler, and the
+// answer is the same fixed refusal the other transport refusals give, with
+// no host value in it.
+func TestServeHTTPRefusesUnknownHost(t *testing.T) {
+	t.Parallel()
+
+	// One hosted app only, so a fall-back host would land on it
+	// deterministically and the test would catch it every run.
+	runtime := apphosttest.NewRuntime(t, deploymentID)
+	env := newEnv(t, ratelimit.Defaults, nil, []config.App{
+		testApp(t, "appa", issuerA, "appa-skills", runtime),
+	}, runtime)
+	token := env.mintedStatus(t, "appa")
+
+	recorder := env.do(http.MethodPost, "unknown.apphost.example.eu", hostA, statusPath, token)
+	if recorder.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("unknown SNI: status = %d (body %q); want 421", recorder.Code, recorder.Body.String())
+	}
+	assertBody(t, recorder, `{"code":"misdirected"}`)
+	if env.rpc.count() != 0 {
+		t.Fatal("the stub was invoked on an unknown SNI")
+	}
+
+	// No SNI at all — a plain-HTTP request — is refused the same way.
+	recorder = env.do(http.MethodPost, "", hostA, statusPath, token)
+	if recorder.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("no SNI: status = %d (body %q); want 421", recorder.Code, recorder.Body.String())
+	}
+	assertBody(t, recorder, `{"code":"misdirected"}`)
+	if env.rpc.count() != 0 {
+		t.Fatal("the stub was invoked without an SNI")
+	}
+}
+
 func TestHostHeaderMustMatchSNI(t *testing.T) {
 	t.Parallel()
 
@@ -100,6 +141,32 @@ func TestHostHeaderMustMatchSNI(t *testing.T) {
 	withPort := env.do(http.MethodPost, hostA, hostA+":8443", statusPath, token)
 	if withPort.Code != http.StatusOK {
 		t.Fatalf("status = %d; want 200 for a matching Host header with a port", withPort.Code)
+	}
+}
+
+// The Host comparison is exact: a trailing dot — the DNS-legal sibling of
+// the app's host, which some resolvers treat as the same name — is not the
+// app's host. The request is refused as misdirected before any handler
+// runs, and the answer carries no host value.
+func TestHostTrailingDotRefused(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, ratelimit.Defaults)
+	token := env.mintedStatus(t, "appa")
+
+	recorder := env.do(http.MethodPost, hostA, hostA+".", statusPath, token)
+	if recorder.Code != http.StatusMisdirectedRequest {
+		t.Fatalf("trailing-dot Host: status = %d (body %q); want 421", recorder.Code, recorder.Body.String())
+	}
+	assertBody(t, recorder, `{"code":"misdirected"}`)
+	if env.rpc.count() != 0 {
+		t.Fatal("the stub was invoked on a trailing-dot Host")
+	}
+
+	// The same request with the exact host is accepted, so the refusal
+	// above is the trailing dot's alone.
+	if got := env.do(http.MethodPost, hostA, hostA, statusPath, token); got.Code != http.StatusOK {
+		t.Fatalf("exact Host: status = %d; want 200", got.Code)
 	}
 }
 

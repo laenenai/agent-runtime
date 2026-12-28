@@ -577,9 +577,8 @@ func TestLimiterCapRefusesNewKeysFailClosed(t *testing.T) {
 }
 
 // TestLimiterSweepNeverResetsLiveBucket proves the sweep only removes
-// buckets with no in-window event: a bucket the window has passed is
-// refilled, the sweep completes a full pass over it, and the bucket still
-// refuses at its limit afterwards.
+// buckets with no in-window event: a bucket holding an in-window event
+// survives a full sweep pass and still refuses at its limit afterwards.
 func TestLimiterSweepNeverResetsLiveBucket(t *testing.T) {
 	t.Parallel()
 
@@ -595,18 +594,81 @@ func TestLimiterSweepNeverResetsLiveBucket(t *testing.T) {
 	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
 		t.Fatal("the second call was refused")
 	}
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); ok {
+		t.Fatal("the third call was admitted; the run bucket should be full")
+	}
 
-	// One window later the bucket starts over, and the sweep's pass (it
-	// starts with the first call after the window) must keep the fresh,
-	// in-window events.
+	// The window passes and the bucket starts over; nine seconds later a
+	// second entry lands, so the bucket holds one in-window event when
+	// the next sweep pass runs.
 	advance(ratelimit.Window + time.Second)
 	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
 		t.Fatal("the call after the window was refused")
 	}
+	advance(9 * time.Second)
 	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
 		t.Fatal("the second call after the window was refused")
 	}
 	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); ok {
-		t.Fatal("the third call after the window was admitted; the sweep reset a live bucket")
+		t.Fatal("the third call after the window was admitted; the run bucket should be full")
+	}
+
+	// The next pass runs now, one window after the previous one, and
+	// visits the bucket while its event is still inside the window: the
+	// bucket must survive it untouched.
+	advance(51 * time.Second)
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); !ok {
+		t.Fatal("the call that triggers the sweep pass was refused")
+	}
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, key); ok {
+		t.Fatal("the call after the pass was admitted; the sweep reset a live bucket")
+	}
+}
+
+// TestLimiterCapRecoversAfterExpiry proves the cap refuses only while the
+// room is genuinely gone: once the window has passed, the sweep frees the
+// expired buckets before the cap counts, so a new caller is admitted again
+// and RefusedAtCap never grows.
+func TestLimiterCapRecoversAfterExpiry(t *testing.T) {
+	t.Parallel()
+
+	now, advance := newClock(testStart)
+	limiter := ratelimit.NewBounded(ratelimit.Defaults, now, 8)
+
+	callA := runKey(testApp, "dep-a", "ten-a", "thr-a", "run-a")
+	callB := runKey(testApp, "dep-b", "ten-b", "thr-b", "run-b")
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callA); !ok {
+		t.Fatal("call A was refused")
+	}
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callB); !ok {
+		t.Fatal("call B was refused")
+	}
+	if got := ratelimit.LiveKeys(limiter); got != 8 {
+		t.Fatalf("live keys = %d; want the cap's 8", got)
+	}
+
+	// The burst is over and everything has expired. The sweep must free
+	// the eight stale buckets before the cap counts — with eight keys
+	// and SweepBatch 256, the pass completes within this very call — so
+	// the new caller fits instead of being refused at the cap forever.
+	advance(ratelimit.Window + time.Second)
+	callC := runKey(testApp, "dep-c", "ten-c", "thr-c", "run-c")
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callC); !ok {
+		t.Fatal("the new caller was refused at the cap after every bucket had expired; the sweep never freed the room")
+	}
+	if got := limiter.RefusedAtCap(); got != 0 {
+		t.Fatalf("cap refusals = %d; want 0 once room exists", got)
+	}
+	if got := ratelimit.LiveKeys(limiter); got != 4 {
+		t.Fatalf("live keys = %d; want call C's four buckets", got)
+	}
+
+	// And the recovered room keeps serving: one more new caller fits.
+	callD := runKey(testApp, "dep-d", "ten-d", "thr-d", "run-d")
+	if ok, _ := limiter.Allow(ratelimit.ScopeStatus, callD); !ok {
+		t.Fatal("the caller after the recovery was refused")
+	}
+	if got := limiter.RefusedAtCap(); got != 0 {
+		t.Fatalf("cap refusals = %d; want 0", got)
 	}
 }

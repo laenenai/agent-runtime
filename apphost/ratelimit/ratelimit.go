@@ -15,7 +15,9 @@
 // empty key behind; buckets the window has passed are forgotten by an
 // amortised sweep — at most SweepBatch keys per call, one pass per Window,
 // continuing across calls — because a finished run's mjti-keyed bucket is
-// never looked up again. The number of live buckets is capped
+// never looked up again. The sweep runs before the cap counts, so a map
+// full of expired buckets frees its room instead of refusing every new
+// caller forever. The number of live buckets is capped
 // (DefaultMaxKeys, or the caller's NewBounded bound): a call whose new
 // buckets would not all fit is refused whole, nothing is evicted or reset,
 // and the refusal is counted in RefusedAtCap, which carries no labels and
@@ -160,8 +162,10 @@ func (l *Limiter) RefusedAtCap() uint64 {
 // the others untouched (contract §3.5). A request is admitted only when
 // all four buckets admit it, and only an admitted request is recorded — a
 // refused request counts nowhere, so a flood of refusals cannot fill a
-// shared bucket and block other callers. A request that would need new
-// buckets beyond the cap is refused whole before anything is created.
+// shared bucket and block other callers. The sweep of expired buckets runs
+// before the cap counts, so a cap refusal reflects the room the sweep just
+// freed. A request that would need new buckets beyond the cap is refused
+// whole before anything is created.
 func (l *Limiter) Allow(s Scope, k Key) (bool, time.Duration) {
 	limits, configured := l.limits[s]
 	if !configured || !validKey(k) {
@@ -199,8 +203,15 @@ func (l *Limiter) Allow(s Scope, k Key) (bool, time.Duration) {
 			}
 		}
 	}
+	// The sweep runs once per call, before the cap counts, on every path
+	// that reaches it: a cap refusal must reflect the room the sweep just
+	// freed. If the sweep ran only on the admitted and rate-refused
+	// paths, a burst that filled the map, expired and stopped would
+	// refuse every new caller forever — each new call needs at least one
+	// new bucket, so each would be refused at the cap before the sweep
+	// ever freed the expired keys.
+	l.sweepExpired(now, cutoff)
 	if refused {
-		l.sweepExpired(now, cutoff)
 		return false, ceilSeconds(retry)
 	}
 
@@ -224,7 +235,6 @@ func (l *Limiter) Allow(s Scope, k Key) (bool, time.Duration) {
 	for i := 0; i < bucketCount; i++ {
 		l.events[names[i]] = append(l.events[names[i]], now)
 	}
-	l.sweepExpired(now, cutoff)
 	return true, 0
 }
 
