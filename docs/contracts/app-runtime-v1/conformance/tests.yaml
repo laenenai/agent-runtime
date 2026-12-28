@@ -358,11 +358,11 @@ tests:
   - {id: APP-3, section: "2.5", side: both, phase: R3, status: stub, then: "app given as an iss URL (the form the runtime emitted before change A-1) is refused"}
   - {id: ISS-1, section: "8", side: runtime, phase: R3, status: stub, then: "the same tenant id (and the same run and thread ids) under two issuers: neither issuer's calls, signals, artifacts, controls or listings see anything of the other's"}
   - {id: ISS-2, section: "8", side: runtime, phase: R3, status: stub, then: "removing an issuer from the registry refuses that issuer's tokens and calls at their next verification, while another issuer's runs continue unaffected"}
-  - {id: AHS-1, section: "16", side: app, phase: R1, status: stub, then: "apphost issuer separation"}
-  - {id: AHS-2, section: "16", side: app, phase: R1, status: stub, then: "apphost issuer removal"}
-  - {id: AHS-3, section: "2.5", side: app, phase: R1, status: stub, then: "apphost cross-app token verification"}
-  - {id: AHS-4, section: "16", side: app, phase: R1, status: stub, then: "apphost cross-app administration"}
-  - {id: AHS-5, section: "3.2", side: app, phase: R1, status: stub, then: "apphost bundle response uniformity"}
-  - {id: AHS-6, section: "10", side: app, phase: R1, status: stub, then: "apphost stopped-skill visibility"}
-  - {id: AHS-7, section: "1", side: app, phase: R1, status: stub, then: "apphost approved-version policy"}
-  - {id: AHS-8, section: "5", side: app, phase: R1, status: stub, then: "apphost content-free diagnostics"}
+  - {id: AHS-1, section: "16", side: app, phase: R1, status: stub, then: "issuer separation"}
+  - {id: AHS-2, section: "16", side: app, phase: R1, status: stub, then: "issuer removal"}
+  - {id: AHS-3, section: "2.5", side: app, phase: R1, status: stub, then: "cross-app token verification"}
+  - {id: AHS-4, section: "16", side: app, phase: R1, status: stub, then: "cross-app administration"}
+  - {id: AHS-5, section: "3.2", side: app, phase: R1, status: stub, then: "bundle response uniformity"}
+  - {id: AHS-6, section: "10", side: app, phase: R1, status: stub, then: "stopped-skill visibility"}
+  - {id: AHS-7, section: "1", side: app, phase: R1, status: stub, then: "approved-version policy"}
+  - {id: AHS-8, section: "5", side: app, phase: R1, status: stub, then: "content-free diagnostics"}

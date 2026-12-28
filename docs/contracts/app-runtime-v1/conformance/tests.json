@@ -3010,7 +3010,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost issuer separation"
+      "then": "issuer separation"
     },
     {
       "id": "AHS-2",
@@ -3018,7 +3018,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost issuer removal"
+      "then": "issuer removal"
     },
     {
       "id": "AHS-3",
@@ -3026,7 +3026,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost cross-app token verification"
+      "then": "cross-app token verification"
     },
     {
       "id": "AHS-4",
@@ -3034,7 +3034,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost cross-app administration"
+      "then": "cross-app administration"
     },
     {
       "id": "AHS-5",
@@ -3042,7 +3042,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost bundle response uniformity"
+      "then": "bundle response uniformity"
     },
     {
       "id": "AHS-6",
@@ -3050,7 +3050,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost stopped-skill visibility"
+      "then": "stopped-skill visibility"
     },
     {
       "id": "AHS-7",
@@ -3058,7 +3058,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost approved-version policy"
+      "then": "approved-version policy"
     },
     {
       "id": "AHS-8",
@@ -3066,7 +3066,7 @@
       "side": "app",
       "phase": "R1",
       "status": "stub",
-      "then": "apphost content-free diagnostics"
+      "then": "content-free diagnostics"
     }
   ]
 }
