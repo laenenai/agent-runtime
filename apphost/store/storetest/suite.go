@@ -761,6 +761,27 @@ func RunStoreSuite(t *testing.T, newStore func(*testing.T) store.Store) {
 			t.Errorf("PublisherKey after revoke = %v", err)
 		}
 	})
+	t.Run("DeliveryAuditOutcomes", func(t *testing.T) {
+		f := newFixture(t, newStore)
+		for index, outcome := range store.DeliveryOutcomes {
+			entry := store.DeliveryAudit{Issuer: issuerA, At: start.Add(time.Duration(index) * time.Second), Outcome: outcome}
+			if err := f.s.AppendDeliveryAudit(f.ctx, entry); err != nil {
+				t.Fatalf("append allowed outcome %q: %v", outcome, err)
+			}
+		}
+		if err := f.s.AppendDeliveryAudit(f.ctx, store.DeliveryAudit{Issuer: issuerA, At: start, Outcome: "unknown-outcome"}); err == nil {
+			t.Fatal("unknown delivery outcome was accepted")
+		}
+		got, err := f.s.DeliveryAudits(f.ctx, issuerA)
+		if err != nil || len(got) != len(store.DeliveryOutcomes) {
+			t.Fatalf("delivery audits = %+v, %v; want the %d allowed outcomes", got, err, len(store.DeliveryOutcomes))
+		}
+		for index, outcome := range store.DeliveryOutcomes {
+			if got[index].Outcome != outcome {
+				t.Errorf("audit %d outcome = %q; want %q", index, got[index].Outcome, outcome)
+			}
+		}
+	})
 	t.Run("DeliveryAuditRoundTrip", func(t *testing.T) {
 		f := newFixture(t, newStore)
 		input := store.DeliveryAudit{

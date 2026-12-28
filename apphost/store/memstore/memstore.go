@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -359,6 +360,9 @@ func (s *Store) Search(_ context.Context, query store.SearchQuery) ([]store.Scor
 
 // AppendDeliveryAudit retains one audit row without query content.
 func (s *Store) AppendDeliveryAudit(_ context.Context, entry store.DeliveryAudit) error {
+	if !slices.Contains(store.DeliveryOutcomes, entry.Outcome) {
+		return errValidation
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry.At = domain.CanonicalTime(entry.At)
