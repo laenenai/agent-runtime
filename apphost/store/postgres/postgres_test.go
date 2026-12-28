@@ -46,7 +46,7 @@ func TestMigrationsApplyForwardOnFreshDatabase(t *testing.T) {
 	if err := s.Migrate(t.Context()); err != nil {
 		t.Fatalf("Migrate: %v", err)
 	}
-	assertMigrationVersion(t, s, 3)
+	assertMigrationVersion(t, s, 4)
 	for _, table := range []string{
 		"apphost_skills", "apphost_skill_versions", "apphost_publisher_keys",
 		"apphost_stops", "apphost_admin_audit", "apphost_delivery_audit",
@@ -66,7 +66,7 @@ func TestMigrateTwiceIsNoop(t *testing.T) {
 	if err := s.Migrate(t.Context()); err != nil {
 		t.Fatalf("second Migrate: %v", err)
 	}
-	assertMigrationVersion(t, s, 3)
+	assertMigrationVersion(t, s, 4)
 }
 
 func TestMigrateConcurrent(t *testing.T) {
@@ -82,7 +82,7 @@ func TestMigrateConcurrent(t *testing.T) {
 			t.Errorf("concurrent Migrate: %v", err)
 		}
 	}
-	assertMigrationVersion(t, s, 3)
+	assertMigrationVersion(t, s, 4)
 }
 
 func TestEveryQueryFiltersByIssuer(t *testing.T) {

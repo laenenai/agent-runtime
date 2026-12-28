@@ -105,6 +105,10 @@ type DeliveryAudit struct {
 	Outcome    string
 }
 
+// DeliveryOutcomes is the closed set of delivery-audit outcomes accepted by
+// every store adapter. Postgres migrations name this list as the SQL counterpart.
+var DeliveryOutcomes = []string{"ok", "invalid_argument", "rate_limited", "not_found", "skill_stopped", "internal", "write_failed"}
+
 // Store is the complete apphost registry and audit port.
 type Store interface {
 	CreateVersion(context.Context, NewVersion) (domain.Version, bool, error)
