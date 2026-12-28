@@ -30,12 +30,13 @@ type Settings struct {
 	PageTokenKeyFile                  string
 	MaxConcurrentBundles              int
 	Production                        bool
+	AllowSelfApprove                  bool
 	LogLevel                          string
 
 	bindErr error
 }
 
-// Bind registers apphost's exact 18 settings flags. Each flag's default comes
+// Bind registers apphost's exact 19 settings flags. Each flag's default comes
 // from its APPHOST_* environment variable, falling back to the built-in value.
 func Bind(flags *pflag.FlagSet) *Settings {
 	settings := &Settings{}
@@ -96,6 +97,17 @@ func Bind(flags *pflag.FlagSet) *Settings {
 		}
 	}
 	flags.BoolVar(&settings.Production, "production", settings.Production, "enable production validation")
+
+	settings.AllowSelfApprove = false
+	if raw, ok := os.LookupEnv("APPHOST_ALLOW_SELF_APPROVE"); ok {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			settings.rememberBindError("APPHOST_ALLOW_SELF_APPROVE must be a boolean")
+		} else {
+			settings.AllowSelfApprove = parsed
+		}
+	}
+	flags.BoolVar(&settings.AllowSelfApprove, "allow-self-approve", settings.AllowSelfApprove, "allow a publisher to approve their own version")
 
 	settings.LogLevel = envOrDefault("APPHOST_LOG_LEVEL", "info")
 	flags.StringVar(&settings.LogLevel, "log-level", settings.LogLevel, "log level")

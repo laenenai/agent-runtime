@@ -12,7 +12,7 @@ import (
 )
 
 const adminAudit = `-- name: AdminAudit :many
-SELECT id, issuer, tenant, at, admin, action, skill_name, skill_hash, key_id, seq FROM apphost_admin_audit a
+SELECT id, issuer, tenant, at, admin, action, skill_name, skill_hash, key_id, seq, self_approve FROM apphost_admin_audit a
 WHERE a.issuer = $1
 ORDER BY a.at, a.id
 `
@@ -37,6 +37,7 @@ func (q *Queries) AdminAudit(ctx context.Context, issuer string) ([]ApphostAdmin
 			&i.SkillHash,
 			&i.KeyID,
 			&i.Seq,
+			&i.SelfApprove,
 		); err != nil {
 			return nil, err
 		}
@@ -93,23 +94,24 @@ func (q *Queries) DeliveryAudits(ctx context.Context, issuer string) ([]ApphostD
 
 const insertAdminAudit = `-- name: InsertAdminAudit :exec
 INSERT INTO apphost_admin_audit (
-  issuer, tenant, at, admin, action, skill_name, skill_hash, key_id, seq
+  issuer, tenant, at, admin, action, skill_name, skill_hash, key_id, seq, self_approve
 ) VALUES (
   $1, $2, $3, $4, $5,
-  $6, $7, $8, $9
+  $6, $7, $8, $9, $10
 )
 `
 
 type InsertAdminAuditParams struct {
-	Issuer    string
-	Tenant    string
-	At        pgtype.Timestamptz
-	Admin     string
-	Action    string
-	SkillName string
-	SkillHash string
-	KeyID     string
-	Seq       *int64
+	Issuer      string
+	Tenant      string
+	At          pgtype.Timestamptz
+	Admin       string
+	Action      string
+	SkillName   string
+	SkillHash   string
+	KeyID       string
+	Seq         *int64
+	SelfApprove bool
 }
 
 func (q *Queries) InsertAdminAudit(ctx context.Context, arg InsertAdminAuditParams) error {
@@ -123,6 +125,7 @@ func (q *Queries) InsertAdminAudit(ctx context.Context, arg InsertAdminAuditPara
 		arg.SkillHash,
 		arg.KeyID,
 		arg.Seq,
+		arg.SelfApprove,
 	)
 	return err
 }

@@ -9,16 +9,17 @@ import (
 )
 
 type ApphostAdminAudit struct {
-	ID        int64
-	Issuer    string
-	Tenant    string
-	At        pgtype.Timestamptz
-	Admin     string
-	Action    string
-	SkillName string
-	SkillHash string
-	KeyID     string
-	Seq       *int64
+	ID          int64
+	Issuer      string
+	Tenant      string
+	At          pgtype.Timestamptz
+	Admin       string
+	Action      string
+	SkillName   string
+	SkillHash   string
+	KeyID       string
+	Seq         *int64
+	SelfApprove bool
 }
 
 type ApphostDeliveryAudit struct {

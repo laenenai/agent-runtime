@@ -98,8 +98,17 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, principal
 	if !ok {
 		return
 	}
-
-	if _, err := s.store.Approve(r.Context(), issuer, tenant, name, hash, policy, principal.Admin, s.now()); err != nil {
+	published, err := s.store.GetVersion(r.Context(), issuer, tenant, name, hash)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	selfApprove := published.PublishedBy == principal.Admin
+	if selfApprove && !s.allowSelfApprove {
+		writeError(w, http.StatusForbidden, "permission_denied", "")
+		return
+	}
+	if _, err := s.store.Approve(r.Context(), issuer, tenant, name, hash, policy, principal.Admin, s.now(), selfApprove); err != nil {
 		writeStoreError(w, err)
 		return
 	}
