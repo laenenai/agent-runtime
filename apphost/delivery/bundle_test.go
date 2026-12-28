@@ -358,11 +358,19 @@ func TestBundleGetErrors(t *testing.T) {
 		requireBundleError(t, response, http.StatusUnauthorized, "unauthenticated")
 	})
 	t.Run("403", func(t *testing.T) {
-		environment := newBundleEnvironment(t, bundleOptions{})
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		environment := newBundleEnvironment(t, bundleOptions{logger: logger})
 		version := environment.addVersion(t, testIssuer, testTenant, "org/stopped", domain.VersionApproved, contractBundle(t, "01-minimal"))
 		environment.stop(t, testIssuer, testTenant, version)
-		response := environment.request(context.Background(), http.MethodGet, "appa", bundlePath(version.Name, version.Hash), environment.token(t, "appa", nil))
+		path := bundlePath(version.Name, version.Hash)
+		response := environment.request(context.Background(), http.MethodGet, "appa", path, environment.token(t, "appa", nil))
 		requireBundleError(t, response, http.StatusForbidden, "skill_stopped")
+		for _, forbidden := range []string{string(version.Name), string(version.Hash), path} {
+			if strings.Contains(logs.String(), forbidden) {
+				t.Errorf("stopped refusal logs contain forbidden skill identity %q:\n%s", forbidden, logs.String())
+			}
+		}
 	})
 	t.Run("404", func(t *testing.T) {
 		environment := newBundleEnvironment(t, bundleOptions{})
