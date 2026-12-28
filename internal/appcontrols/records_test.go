@@ -106,8 +106,8 @@ func TestApplySameSeqNewJTI(t *testing.T) {
 	if got, err := store.ApplyStop(ctx, k, first, now); err != nil || got != Applied {
 		t.Fatalf("first ApplyStop = %v, %v; want applied", got, err)
 	}
-	if got, err := store.ApplyStop(ctx, k, second, now); err != nil || got != Stale {
-		t.Fatalf("same-seq new-jti ApplyStop = %v, %v; want stale", got, err)
+	if got, err := store.ApplyStop(ctx, k, second, now); err != nil || got != Repeat {
+		t.Fatalf("same-seq new-jti ApplyStop = %v, %v; want repeat", got, err)
 	}
 }
 
@@ -435,6 +435,34 @@ func TestOlderCommandCannotWinAfterDelete(t *testing.T) {
 	rec = readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
 	if rec.Seq != 6 || rec.State != StateStopped {
 		t.Fatalf("record = %+v, want seq 6 stopped", rec)
+	}
+}
+
+// TestSameSeqAfterDeleteRestoresAndRepeats proves the deleted-record branch is
+// also a same-seq retry: it restores ordering history, then lets the caller
+// finish its remaining idempotent steps.
+func TestSameSeqAfterDeleteRestoresAndRepeats(t *testing.T) {
+	store, js, k := openRecordsStore(t)
+	ctx := recordsContext(t)
+	now := time.Now().UTC()
+	target := appauth.ControlTarget{Kind: "skill", Name: "org/guarded"}
+	if got, err := store.ApplyStop(ctx, k, stopCmd(5, target, now.Unix(), 0, "newer"), now); err != nil || got != Applied {
+		t.Fatalf("stop seq 5 = %v, %v; want applied", got, err)
+	}
+	kv, err := js.KeyValue(ctx, natsx.KVControls)
+	if err != nil {
+		t.Fatalf("KeyValue: %v", err)
+	}
+	key := StopKey(k, "skill", "org/guarded", "", "")
+	if err := kv.Delete(ctx, key); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if got, err := store.ApplyStop(ctx, k, stopCmd(5, target, now.Unix(), 0, "newer"), now); err != nil || got != Repeat {
+		t.Fatalf("same-seq stop after delete = %v, %v; want repeat", got, err)
+	}
+	rec := readStoredRecord(ctx, t, js, k, "skill", "org/guarded", "", "")
+	if rec.Seq != 5 {
+		t.Fatalf("restored record = %+v, want seq 5", rec)
 	}
 }
 

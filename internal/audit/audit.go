@@ -28,19 +28,27 @@
 //     same change cannot duplicate it and two changes cannot collapse into one.
 //   - An input record's message ID is input/<run_id>, so a retried intake
 //     leaves one record.
+//   - An app control's message ID is derived from its tenant key, exact stop
+//     record key and seq, never its issuer-scoped JTI, so a re-signed retry
+//     dedupes without collapsing commands from different issuers.
 package audit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/laenenai/agent-runtime/internal/appcontrols"
 	"github.com/laenenai/agent-runtime/internal/natsx"
 	"github.com/laenenai/agent-runtime/internal/telemetry"
 	"github.com/laenenai/agent-runtime/internal/tenancy"
@@ -287,10 +295,11 @@ func PublishControl(ctx context.Context, js jetstream.JetStream, rec ControlReco
 	return nil
 }
 
-// PublishAppControl writes an applied app stop or resume with Nats-Msg-Id
-// appcontrol/<jti>. App-control revisions belong to a different store than
-// operator revisions, so the jti namespace prevents cross-store ID collisions.
-func PublishAppControl(ctx context.Context, js jetstream.JetStream, rec ControlRecord, jti string) error {
+// PublishAppControl writes an applied or repeated app stop or resume with a
+// Nats-Msg-Id derived from the stored command identity. The tenant key includes
+// the issuer, so issuer-scoped JTIs cannot collide across tenants and changing
+// only the JTI on a same-seq retry does not change the dedupe identity.
+func PublishAppControl(ctx context.Context, js jetstream.JetStream, rec ControlRecord, stopKey string, seq uint64) error {
 	if err := validateTenantKey(rec.TenantKey); err != nil {
 		return fmt.Errorf("audit: publish app control: tenant key: %w", err)
 	}
@@ -299,18 +308,42 @@ func PublishAppControl(ctx context.Context, js jetstream.JetStream, rec ControlR
 	default:
 		return fmt.Errorf("audit: publish app control: unknown action %q", rec.Action)
 	}
-	if !natsx.ValidID(jti) {
-		return fmt.Errorf("audit: publish app control: jti: %w", natsx.ErrInvalidID)
+	if stopKey == "" {
+		return errors.New("audit: publish app control: stop key is required")
+	}
+	if !appcontrols.ValidateStopKeyShape(stopKey) {
+		return errors.New("audit: publish app control: invalid stop key")
+	}
+	if seq == 0 {
+		return errors.New("audit: publish app control: seq is zero")
 	}
 	fillAuditIDs(ctx, &rec.CorrelationID, &rec.TraceID)
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return fmt.Errorf("audit: encode app control %s: %w", rec.Action, err)
 	}
-	if err := publishMsg(ctx, js, ControlSubject(rec.TenantKey), data, "appcontrol/"+jti); err != nil {
+	msgID := appControlMessageID(rec.TenantKey.String(), stopKey, seq)
+	if err := publishMsg(ctx, js, ControlSubject(rec.TenantKey), data, msgID); err != nil {
 		return fmt.Errorf("audit: publish app control %s: %w", rec.Action, err)
 	}
 	return nil
+}
+
+// appControlMessageID hashes unambiguous length-prefixed fields: tenant key,
+// exact stop record key and decimal seq. Each string is prefixed by its uint64
+// big-endian byte length, matching the runtime's other SHA-256 idempotency IDs.
+func appControlMessageID(tenantKey, stopKey string, seq uint64) string {
+	h := sha256.New()
+	field := func(s string) {
+		var n [8]byte
+		binary.BigEndian.PutUint64(n[:], uint64(len(s)))
+		_, _ = h.Write(n[:])
+		_, _ = h.Write([]byte(s))
+	}
+	field(tenantKey)
+	field(stopKey)
+	field(strconv.FormatUint(seq, 10))
+	return "appcontrol/" + hex.EncodeToString(h.Sum(nil)[:16])
 }
 
 // SignalSchema identifies a run-signal anomaly record's shape (§17).

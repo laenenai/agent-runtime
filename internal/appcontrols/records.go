@@ -5,7 +5,8 @@
 // swap on the KV revision; a resume updates that record to state "resumed"
 // rather than deleting it. Ordering is by the record's Seq: a command is
 // applied only when its Seq is strictly greater than the stored one, so a late
-// or re-signed old command can never undo a newer decision.
+// or re-signed old command can never undo a newer decision. An equal Seq is a
+// Repeat: it changes no record, but lets the caller finish idempotent steps.
 //
 // Records live under "app.<tenant key>.<kind>.<name>.<hash|_>.<space|_>",
 // separate from an operator's switches in the same bucket. Every segment is
@@ -50,12 +51,13 @@ type Result string
 const (
 	// Applied means the command was newer than the stored record and written.
 	Applied Result = "applied"
-	// Stale means the command's Seq was not greater than the stored one.
+	// Stale means the command's Seq was lower than the stored one.
 	Stale Result = "stale"
-	// Repeat is ApplyCancel's answer for a command whose Seq equals the stored
-	// record's: the same command again (a retry, or the same seq re-signed).
-	// Nothing is written; the caller redoes its remaining, idempotent steps
-	// and answers Stale outward. It is never sent to a client.
+	// Repeat is the answer for a command whose Seq equals the stored record's:
+	// the same command again (a retry, or the same seq re-signed). No new
+	// decision is written, although an equal retry may restore deleted ordering
+	// history; the caller redoes its remaining, idempotent steps and answers
+	// Stale outward. It is never sent to a client.
 	Repeat Result = "repeat"
 )
 
@@ -244,7 +246,9 @@ func checkTenantKey(tk tenancy.Key) error {
 	return nil
 }
 
-func stopKeyForCommand(tk tenancy.Key, cmd appauth.ControlCommand) (string, error) {
+// StopKeyForCommand returns the exact appcontrols record key cmd targets.
+// Thread targets are converted to their issuer-scoped internal thread ids.
+func StopKeyForCommand(tk tenancy.Key, cmd appauth.ControlCommand) (string, error) {
 	t := cmd.Target
 	switch t.Kind {
 	case "thread":
@@ -287,8 +291,9 @@ func stopKeyForCommand(tk tenancy.Key, cmd appauth.ControlCommand) (string, erro
 }
 
 // ApplyStop applies one app stop or resume command with one CAS on the record's
-// KV revision. A command whose Seq is not greater than the stored record's is
-// Stale and changes nothing. Resume updates the record's state to "resumed".
+// KV revision. A lower Seq is Stale; an equal Seq is Repeat. Neither writes a
+// new decision, but either may restore a deleted record's ordering history.
+// Resume updates the record's state to "resumed".
 func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.ControlCommand, now time.Time) (Result, error) {
 	if err := checkTenantKey(tk); err != nil {
 		return "", err
@@ -314,7 +319,7 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 	if cmd.Action == "stop" && cmd.Reason == "" {
 		return "", errors.New("appcontrols: stop reason is required")
 	}
-	key, err := stopKeyForCommand(tk, cmd)
+	key, err := StopKeyForCommand(tk, cmd)
 	if err != nil {
 		return "", err
 	}
@@ -350,7 +355,8 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 			if deleted {
 				if prior.Seq >= cmd.Seq {
 					// Restore a tombstone holding the last seq so a later
-					// command still orders against it, then report stale.
+					// command still orders against it, then report Repeat
+					// for an equal seq and Stale for a lower seq.
 					tombstone := Record{
 						Seq:     prior.Seq,
 						State:   StateResumed,
@@ -370,6 +376,9 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 						}
 						return "", fmt.Errorf("appcontrols: restore tombstone: %w", err)
 					}
+					if prior.Seq == cmd.Seq {
+						return Repeat, nil
+					}
 					return Stale, nil
 				}
 				next.Version = prior.Version + 1
@@ -382,7 +391,10 @@ func (s *Store) ApplyStop(ctx context.Context, tk tenancy.Key, cmd appauth.Contr
 			if decErr != nil {
 				return "", decErr
 			}
-			if cur.Seq >= cmd.Seq {
+			if cur.Seq == cmd.Seq {
+				return Repeat, nil
+			}
+			if cur.Seq > cmd.Seq {
 				return Stale, nil
 			}
 			next.Version = cur.Version + 1

@@ -314,24 +314,36 @@ func (a *api) ApplyAppControl(
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
 	}
 	out := v1.ApplyAppControlResponse_RESULT_STALE
-	if result == appcontrols.Applied {
+	switch result {
+	case appcontrols.Applied:
 		out = v1.ApplyAppControlResponse_RESULT_APPLIED
-		rec := audit.ControlRecord{
-			Schema:    audit.ControlSchema,
-			Action:    cmd.Action,
-			Kind:      cmd.Target.Kind,
-			Name:      cmd.Target.Name,
-			TenantKey: tenantKey,
-			Reason:    cmd.Reason,
-			By:        "app:" + cmd.Iss,
-			At:        at,
-		}
-		if err := audit.PublishAppControl(ctx, a.js, rec, cmd.JTI); err != nil {
-			// The switch is already written. Unavailable means "not applied" to
-			// the app, so an audit failure must still answer APPLIED, not invite
-			// a retry under a new jti. Never log the tenant key or reason here.
-			slog.Warn("apigw: publish the app control audit record", "action", cmd.Action, "jti", cmd.JTI, "error", err)
-		}
+	case appcontrols.Repeat:
+		// A same-seq retry answers STALE outward but finishes the audit step.
+	case appcontrols.Stale:
+		return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
+	default:
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
+	}
+	stopKey, err := appcontrols.StopKeyForCommand(tenantKey, cmd)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("apply the control command"))
+	}
+	rec := audit.ControlRecord{
+		Schema:      audit.ControlSchema,
+		Action:      cmd.Action,
+		Kind:        cmd.Target.Kind,
+		Name:        cmd.Target.Name,
+		TenantKey:   tenantKey,
+		Reason:      cmd.Reason,
+		By:          "app:" + cmd.Iss,
+		At:          at,
+		CausationID: cmd.JTI,
+	}
+	if err := audit.PublishAppControl(ctx, a.js, rec, stopKey, cmd.Seq); err != nil {
+		// The switch is already written. An audit failure never changes the
+		// answer: APPLIED for a new command, STALE for a same-seq retry. Never
+		// log the tenant key or reason here.
+		slog.Warn("apigw: publish the app control audit record", "action", cmd.Action, "jti", cmd.JTI, "error", err)
 	}
 	return connect.NewResponse(&v1.ApplyAppControlResponse{Result: out}), nil
 }
