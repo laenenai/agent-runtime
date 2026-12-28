@@ -155,4 +155,9 @@ func TestBundleUnsupportedWriteDeadlineFailsClosed(t *testing.T) {
 	if bytes.Contains(response.Body.Bytes(), data) {
 		t.Fatal("unsupported write deadline leaked bundle bytes")
 	}
+	// Nothing was delivered, so the audit must not claim a delivery.
+	audits, err := registry.DeliveryAudits(context.Background(), testIssuer)
+	if err != nil || len(audits) != 1 || audits[0].Outcome != "internal" {
+		t.Fatalf("delivery audits = %+v, %v; want one internal row and no ok row", audits, err)
+	}
 }
