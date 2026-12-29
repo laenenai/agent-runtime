@@ -102,18 +102,28 @@ if [ "$no_cert_code" = 200 ] || { [ "$no_cert_status" -eq 0 ] && [ "$no_cert_cod
   exit 1
 fi
 
-if ! lab_run 15s openssl s_client -brief -tls1_3 -connect "$lb_ip:443" \
-  -servername hdm.apphost.home.laenen.ai </dev/null >/dev/null 2>&1; then
+# curl, not `openssl s_client`: macOS ships LibreSSL, whose s_client lacks
+# -brief, and a command that always fails would make the unknown-SNI check
+# pass vacuously. --resolve pins the LB address while sending the SNI; the
+# known name must verify against the public chain (the server itself allows
+# only TLS 1.3), and the
+# unknown name must fail in the TLS handshake itself (curl exit 35).
+set +e
+known_sni_code="$(lab_run 15s curl --silent --output /dev/null \
+  --resolve "hdm.apphost.home.laenen.ai:443:$lb_ip" \
+  --write-out '%{http_code}' https://hdm.apphost.home.laenen.ai/ 2>/dev/null)"
+known_sni_status=$?
+lab_run 15s curl --silent --output /dev/null --insecure \
+  --resolve "unknown.apphost.home.laenen.ai:443:$lb_ip" \
+  https://unknown.apphost.home.laenen.ai/ >/dev/null 2>&1
+unknown_sni_status=$?
+set -e
+if [ "$known_sni_status" -ne 0 ] || [ "$known_sni_code" = 000 ]; then
   echo "lab apphost smoke: the hdm SNI TLS handshake failed" >&2
   exit 1
 fi
-set +e
-lab_run 15s openssl s_client -brief -tls1_3 -connect "$lb_ip:443" \
-  -servername unknown.apphost.home.laenen.ai </dev/null >/dev/null 2>&1
-unknown_sni_status=$?
-set -e
-if [ "$unknown_sni_status" -eq 0 ]; then
-  echo "lab apphost smoke: an unknown SNI completed its TLS handshake" >&2
+if [ "$unknown_sni_status" -ne 35 ]; then
+  echo "lab apphost smoke: an unknown SNI did not fail its TLS handshake" >&2
   exit 1
 fi
 
