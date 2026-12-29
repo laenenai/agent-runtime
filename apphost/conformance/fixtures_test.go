@@ -354,6 +354,7 @@ func (l *lab) start(selected []string, includeBGrants bool, options startOptions
 			SecretAccessKey string `json:"secret_access_key"`
 		}{options.s3.Credentials.AccessKeyID(), options.s3.Credentials.SecretAccessKey()}
 		settings.S3CredentialsFile = filepath.Join(l.dir, "s3-credentials.json")
+		settings.S3Insecure = !options.s3.Secure
 		writeJSONFixture(l.t, settings.S3CredentialsFile, credentials)
 	}
 

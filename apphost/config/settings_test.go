@@ -31,6 +31,7 @@ var flagSpecs = []flagSpec{
 	{name: "s3-bucket", env: "APPHOST_S3_BUCKET", envValue: "env-bucket", flagValue: "flag-bucket", get: func(s *config.Settings) string { return s.S3Bucket }},
 	{name: "s3-region", env: "APPHOST_S3_REGION", envValue: "env-region", flagValue: "flag-region", get: func(s *config.Settings) string { return s.S3Region }},
 	{name: "s3-credentials-file", env: "APPHOST_S3_CREDENTIALS_FILE", envValue: "env-s3.json", flagValue: "flag-s3.json", get: func(s *config.Settings) string { return s.S3CredentialsFile }},
+	{name: "s3-insecure", env: "APPHOST_S3_INSECURE", def: "false", envValue: "true", flagValue: "false", get: func(s *config.Settings) string { return strconv.FormatBool(s.S3Insecure) }},
 	{name: "page-token-key-file", env: "APPHOST_PAGE_TOKEN_KEY_FILE", envValue: "env-page.key", flagValue: "flag-page.key", get: func(s *config.Settings) string { return s.PageTokenKeyFile }},
 	{name: "max-concurrent-bundles", env: "APPHOST_MAX_CONCURRENT_BUNDLES", def: "8", envValue: "9", flagValue: "10", get: func(s *config.Settings) string { return strconv.Itoa(s.MaxConcurrentBundles) }},
 	{name: "ratelimit-max-keys", env: "APPHOST_RATELIMIT_MAX_KEYS", def: "100000", envValue: "100001", flagValue: "100002", get: func(s *config.Settings) string { return strconv.Itoa(s.RateLimitMaxKeys) }},
@@ -55,8 +56,8 @@ func unsetEnv(t *testing.T, key string) {
 }
 
 func TestEveryFlagHasEnv(t *testing.T) {
-	if len(flagSpecs) != 20 {
-		t.Fatalf("specification table has %d entries, want exactly 20", len(flagSpecs))
+	if len(flagSpecs) != 21 {
+		t.Fatalf("specification table has %d entries, want exactly 21", len(flagSpecs))
 	}
 	for _, spec := range flagSpecs {
 		unsetEnv(t, spec.env)
@@ -66,7 +67,7 @@ func TestEveryFlagHasEnv(t *testing.T) {
 	got := map[string]bool{}
 	fs.VisitAll(func(flag *pflag.Flag) { got[flag.Name] = true })
 	if len(got) != len(flagSpecs) {
-		t.Errorf("registered flags = %v, want exactly the 20 flag/env pairs", got)
+		t.Errorf("registered flags = %v, want exactly the 21 flag/env pairs", got)
 	}
 	for _, spec := range flagSpecs {
 		if spec.env == "" {
@@ -108,7 +109,7 @@ func TestFlagOverridesEnvOverridesDefault(t *testing.T) {
 				fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 				settings := config.Bind(fs)
 				args := []string{"--" + spec.name, spec.flagValue}
-				if spec.name == "production" || spec.name == "allow-self-approve" {
+				if spec.name == "production" || spec.name == "allow-self-approve" || spec.name == "s3-insecure" {
 					args = []string{"--" + spec.name + "=" + spec.flagValue}
 				}
 				if err := fs.Parse(args); err != nil {
@@ -170,6 +171,13 @@ func TestConfigValidate(t *testing.T) {
 			s.PageTokenKeyFile = "page.key"
 			s.AdminTLSCertFile = "admin.crt"
 		}},
+		{name: "production insecure s3", mutate: func(s *config.Settings) {
+			s.Production = true
+			s.S3Insecure = true
+			s.PageTokenKeyFile = "page.key"
+			s.AdminTLSCertFile = "admin.crt"
+			s.AdminTLSKeyFile = "admin.key"
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			settings := valid
@@ -204,12 +212,13 @@ func TestRateLimitMaxKeysRefusesInvalidValues(t *testing.T) {
 	}
 }
 
-// bindBooleans binds a lab configuration with the two boolean settings
-// controlled by the caller: both start unset, the required files are set.
+// bindBooleans binds a lab configuration with the boolean settings controlled
+// by the caller: all start unset, the required files are set.
 func bindBooleans(t *testing.T, env map[string]string, args []string) (*config.Settings, error) {
 	t.Helper()
 	unsetEnv(t, "APPHOST_PRODUCTION")
 	unsetEnv(t, "APPHOST_ALLOW_SELF_APPROVE")
+	unsetEnv(t, "APPHOST_S3_INSECURE")
 	t.Setenv("APPHOST_APPS_FILE", "apps.yaml")
 	t.Setenv("APPHOST_ADMINS_FILE", "admins.yaml")
 	for key, value := range env {
@@ -224,7 +233,7 @@ func bindBooleans(t *testing.T, env map[string]string, args []string) (*config.S
 // never silently becomes true. Unset or empty self-approval means false, the
 // safe side. (Q15 ruling: strconv.ParseBool spellings stay accepted.)
 func TestAllowSelfApproveRejectsNonBoolean(t *testing.T) {
-	for _, key := range []string{"APPHOST_ALLOW_SELF_APPROVE", "APPHOST_PRODUCTION"} {
+	for _, key := range []string{"APPHOST_ALLOW_SELF_APPROVE", "APPHOST_PRODUCTION", "APPHOST_S3_INSECURE"} {
 		for _, value := range []string{"yes", "on", "maybe"} {
 			t.Run(key+"="+value, func(t *testing.T) {
 				settings, err := bindBooleans(t, map[string]string{key: value}, nil)
@@ -234,7 +243,7 @@ func TestAllowSelfApproveRejectsNonBoolean(t *testing.T) {
 				if err := settings.Validate(); !errors.Is(err, config.ErrInvalidConfig) {
 					t.Errorf("Validate() error = %v, want ErrInvalidConfig", err)
 				}
-				if settings.AllowSelfApprove || settings.Production {
+				if settings.AllowSelfApprove || settings.Production || settings.S3Insecure {
 					t.Errorf("%s=%q became true", key, value)
 				}
 			})

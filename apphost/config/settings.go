@@ -27,6 +27,7 @@ type Settings struct {
 	BlobDir                           string
 	S3Endpoint, S3Bucket, S3Region    string
 	S3CredentialsFile                 string
+	S3Insecure                        bool
 	PageTokenKeyFile                  string
 	MaxConcurrentBundles              int
 	RateLimitMaxKeys                  int
@@ -37,7 +38,7 @@ type Settings struct {
 	bindErr error
 }
 
-// Bind registers apphost's exact 20 settings flags. Each flag's default comes
+// Bind registers apphost's exact 21 settings flags. Each flag's default comes
 // from its APPHOST_* environment variable, falling back to the built-in value.
 func Bind(flags *pflag.FlagSet) *Settings {
 	settings := &Settings{}
@@ -68,6 +69,15 @@ func Bind(flags *pflag.FlagSet) *Settings {
 	settings.S3Bucket = envOrDefault("APPHOST_S3_BUCKET", "")
 	settings.S3Region = envOrDefault("APPHOST_S3_REGION", "")
 	settings.S3CredentialsFile = envOrDefault("APPHOST_S3_CREDENTIALS_FILE", "")
+	settings.S3Insecure = false
+	if raw, ok := os.LookupEnv("APPHOST_S3_INSECURE"); ok {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			settings.rememberBindError("APPHOST_S3_INSECURE must be a boolean")
+		} else {
+			settings.S3Insecure = parsed
+		}
+	}
 	settings.PageTokenKeyFile = envOrDefault("APPHOST_PAGE_TOKEN_KEY_FILE", "")
 	flags.StringVar(&settings.BlobBackend, "blob-backend", settings.BlobBackend, "blob backend: s3 or fs")
 	flags.StringVar(&settings.BlobDir, "blob-dir", settings.BlobDir, "filesystem blob directory")
@@ -75,6 +85,7 @@ func Bind(flags *pflag.FlagSet) *Settings {
 	flags.StringVar(&settings.S3Bucket, "s3-bucket", settings.S3Bucket, "S3 bucket")
 	flags.StringVar(&settings.S3Region, "s3-region", settings.S3Region, "S3 region")
 	flags.StringVar(&settings.S3CredentialsFile, "s3-credentials-file", settings.S3CredentialsFile, "S3 credentials JSON file")
+	flags.BoolVar(&settings.S3Insecure, "s3-insecure", settings.S3Insecure, "allow plaintext S3 outside production")
 	flags.StringVar(&settings.PageTokenKeyFile, "page-token-key-file", settings.PageTokenKeyFile, "32-byte page-token key file")
 
 	settings.MaxConcurrentBundles = 8
@@ -152,6 +163,9 @@ func (s *Settings) Validate() error {
 	}
 	if s.BlobBackend != "s3" {
 		return invalidField("blob_backend", "must be s3 in production")
+	}
+	if s.S3Insecure {
+		return invalidField("s3_insecure", "must be false in production")
 	}
 	if s.PageTokenKeyFile == "" {
 		return invalidField("page_token_key_file", "is required in production")

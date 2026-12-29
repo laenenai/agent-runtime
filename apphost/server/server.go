@@ -303,7 +303,7 @@ func openBlobs(ctx context.Context, settings *config.Settings, override blob.Sto
 		}
 		objects, err := s3blob.New(ctx, s3blob.Config{
 			Endpoint: settings.S3Endpoint, Bucket: settings.S3Bucket, Region: settings.S3Region,
-			Credentials: credentials, Secure: settings.Production,
+			Credentials: credentials, Secure: !settings.S3Insecure,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("apphost/server: open S3 blob store: %w", err)
@@ -343,7 +343,7 @@ func readS3Credentials(path string) (config.S3Credentials, error) {
 
 func loadPageKey(settings *config.Settings, logger *slog.Logger) (delivery.PageTokenKey, error) {
 	var raw []byte
-	if settings.Production {
+	if settings.PageTokenKeyFile != "" || settings.Production {
 		var err error
 		raw, err = os.ReadFile(settings.PageTokenKeyFile) // #nosec G304 -- the operator explicitly chose this key file.
 		if err != nil {
