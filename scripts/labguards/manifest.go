@@ -846,8 +846,8 @@ func auditApphostDeployment(g *guard, object map[string]any, source string, poli
 			g.fail("%s %s must be set", containerLabel, name)
 		}
 	}
-	if env["APPHOST_HEALTH_LISTEN"] != "$(POD_IP):9090" {
-		g.fail("%s APPHOST_HEALTH_LISTEN must be $(POD_IP):9090", containerLabel)
+	if env["APPHOST_HEALTH_LISTEN"] != ":9090" {
+		g.fail("%s APPHOST_HEALTH_LISTEN must be :9090", containerLabel)
 	}
 	if !healthProbeMatches(main, "readinessProbe", "/readyz") {
 		g.fail("%s readiness probe must use /readyz on the health port", containerLabel)

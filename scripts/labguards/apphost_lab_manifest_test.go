@@ -78,7 +78,7 @@ spec:
                 fieldRef:
                   fieldPath: status.podIP
             - name: APPHOST_HEALTH_LISTEN
-              value: "$(POD_IP):9090"
+              value: ":9090"
             - name: APPHOST_LISTEN
               value: ":8443"
             - name: APPHOST_ADMIN_LISTEN
@@ -457,8 +457,8 @@ func TestApphostLabGuardFailsOnEveryMutation(t *testing.T) {
 		},
 		{
 			name:     "health listener not bound to the pod IP",
-			rendered: mutateApphostLab(`value: "$(POD_IP):9090"`, `value: "127.0.0.1:9090"`),
-			want:     "Deployment/apphost container/apphost APPHOST_HEALTH_LISTEN must be $(POD_IP):9090",
+			rendered: mutateApphostLab(`value: ":9090"`, `value: "127.0.0.1:9090"`),
+			want:     "Deployment/apphost container/apphost APPHOST_HEALTH_LISTEN must be :9090",
 		},
 		{
 			name:     "dev-lab flag missing",

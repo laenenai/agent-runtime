@@ -83,9 +83,11 @@ spec:
               value: ":8443"
             - name: APPHOST_ADMIN_LISTEN
               value: ":9443"
-            # Kubelet probes arrive at the pod interface, not loopback.
+            # Kubelet probes arrive at the pod interface and kubectl
+            # port-forward (the smoke test) at loopback, so bind both; the
+            # NetworkPolicy still limits who reaches 9090 on the pod IP.
             - name: APPHOST_HEALTH_LISTEN
-              value: "$(POD_IP):9090"
+              value: ":9090"
             - name: APPHOST_APPS_FILE
               value: /etc/apphost/apps/apps.yaml
             - name: APPHOST_ADMINS_FILE
