@@ -13,7 +13,7 @@ lab_timeout_init
 . scripts/lib/lab-deploy.sh || exit 1
 umask 077
 
-KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
+KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/apphost-deployer.kubeconfig}"
 kube=(kubectl --kubeconfig "$KUBECONFIG" --request-timeout=20s)
 namespace=apphost-lab
 work="$PWD/build/lab/apphost"
@@ -45,7 +45,7 @@ say() { echo "[$(stamp)] lab apphost deploy: $*"; }
 # Presence only. In particular this never reads database_url, credentials.json,
 # hdm's tls.key or the OTLP headers and never applies an object under these names.
 say "checking the homelab Secret inventory"
-require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-lab-hdm-tls
+require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-hdm-tls
 
 # The page-token key survives redeploys. The shared helper executes no generator
 # and performs no apply when this Secret already exists.

@@ -230,9 +230,9 @@ var labPolicies = map[string]labPolicy{
 		serviceAccounts: []string{"apphost"},
 		referenceableSecrets: map[string]bool{
 			// Homelab-owned, existence-checked but never read by the deploy.
-			"apphost-lab-pg":      true,
-			"apphost-lab-s3":      true,
-			"apphost-lab-hdm-tls": true,
+			"apphost-lab-pg":  true,
+			"apphost-lab-s3":  true,
+			"apphost-hdm-tls": true,
 			// Generated once and preserved by scripts/lab-apphost-deploy.sh.
 			"apphost-lab-page-key":  true,
 			"apphost-lab-admin-tls": true,
@@ -248,8 +248,9 @@ var labPolicies = map[string]labPolicy{
 			"@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@",
 		},
 		services: &serviceRules{
-			loadBalancerName:  "apphost",
-			loadBalancerPorts: map[int]int{443: 8443},
+			loadBalancerName:    "apphost",
+			loadBalancerAddress: "192.168.10.254",
+			loadBalancerPorts:   map[int]int{443: 8443},
 		},
 		requiredDeployments: []string{"apphost"},
 		apphostDeployment:   true,
@@ -506,6 +507,8 @@ func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, p
 		auditDeploymentName(g, object, source, ns, policy)
 		auditOpenBaoLogin(g, object, source, ns, policy)
 		auditInputIdentity(g, object, source, ns, policy)
+		auditRestrictedApphostPods(g, object, source, policy)
+		auditApphostS3Config(g, object, source, policy)
 		auditApphostDeployment(g, object, source, policy)
 	}
 }
@@ -667,9 +670,85 @@ func auditRequiredDeployments(g *guard, rendered []map[string]any, ns string, po
 	}
 }
 
+// auditRestrictedApphostPods applies the apphost-lab namespace's enforced
+// restricted PodSecurity baseline to every pod template, including smoke Jobs
+// and init containers. The same checks run on raw and rendered objects.
+func auditRestrictedApphostPods(g *guard, object map[string]any, source string, policy labPolicy) {
+	if !policy.apphostDeployment {
+		return
+	}
+	pod := podSpec(object)
+	if pod == nil {
+		return
+	}
+	label := source + ": " + scalarString(object["kind"]) + "/" + objectName(object)
+	podSecurity, _ := pod["securityContext"].(map[string]any)
+	if podSecurity["runAsNonRoot"] != true {
+		g.fail("%s runAsNonRoot must be true", label)
+	}
+	seccomp, _ := podSecurity["seccompProfile"].(map[string]any)
+	if scalarString(seccomp["type"]) != "RuntimeDefault" {
+		g.fail("%s seccompProfile.type must be RuntimeDefault", label)
+	}
+	volumes, _ := pod["volumes"].([]any)
+	for _, item := range volumes {
+		volume, ok := item.(map[string]any)
+		if ok && volume["hostPath"] != nil {
+			g.fail("%s volume/%s uses forbidden hostPath", label, scalarString(volume["name"]))
+		}
+	}
+	for _, group := range [...]string{"initContainers", "containers", "ephemeralContainers"} {
+		containers, _ := pod[group].([]any)
+		for _, entry := range containers {
+			container, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			containerLabel := label + " container/" + scalarString(container["name"])
+			security, _ := container["securityContext"].(map[string]any)
+			if security["allowPrivilegeEscalation"] != false {
+				g.fail("%s allowPrivilegeEscalation must be false", containerLabel)
+			}
+			capabilities, _ := security["capabilities"].(map[string]any)
+			if !dropsAllCapabilities(capabilities) || addsCapabilities(capabilities["add"]) {
+				g.fail("%s must drop ALL capabilities", containerLabel)
+			}
+			ports, _ := container["ports"].([]any)
+			for _, item := range ports {
+				port, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if hostPort, present := port["hostPort"]; present && hostPort != 0 {
+					g.fail("%s port/%s uses forbidden hostPort", containerLabel, scalarString(port["name"]))
+				}
+			}
+		}
+	}
+}
+
+// auditApphostS3Config pins the lab's host-only TLS endpoint and bucket
+// settings. Violations never echo the configured endpoint or bucket found.
+func auditApphostS3Config(g *guard, object map[string]any, source string, policy labPolicy) {
+	if !policy.apphostDeployment || scalarString(object["kind"]) != "ConfigMap" || objectName(object) != "apphost-s3" {
+		return
+	}
+	label := source + ": ConfigMap/apphost-s3"
+	data, _ := object["data"].(map[string]any)
+	if scalarString(data["APPHOST_S3_ENDPOINT"]) != "s3.home.laenen.ai" {
+		g.fail("%s APPHOST_S3_ENDPOINT must be the lab's host-only TLS endpoint", label)
+	}
+	if scalarString(data["APPHOST_S3_BUCKET"]) != "apphost-lab" {
+		g.fail("%s APPHOST_S3_BUCKET is not the apphost-lab bucket", label)
+	}
+	if scalarString(data["APPHOST_S3_REGION"]) != "us-east-1" {
+		g.fail("%s APPHOST_S3_REGION must be us-east-1", label)
+	}
+}
+
 // auditApphostDeployment enforces the apphost lab's complete process boundary.
 // The checks are positive rather than merely prohibitive: deleting a security
-// setting, probe, resource bound or production setting must fail closed just as
+// setting, probe, resource bound or process-mode setting must fail closed just as
 // replacing it with an unsafe value does.
 func auditApphostDeployment(g *guard, object map[string]any, source string, policy labPolicy) {
 	if !policy.apphostDeployment || scalarString(object["kind"]) != "Deployment" || objectName(object) != "apphost" {
@@ -718,6 +797,10 @@ func auditApphostDeployment(g *guard, object map[string]any, source string, poli
 		return
 	}
 	containerLabel := label + " container/apphost"
+	args, _ := main["args"].([]any)
+	if len(args) != 2 || args[0] != "serve" || args[1] != "--dev-lab" {
+		g.fail("%s args must be exactly serve --dev-lab", containerLabel)
+	}
 	security, _ := main["securityContext"].(map[string]any)
 	if security["allowPrivilegeEscalation"] != false {
 		g.fail("%s allowPrivilegeEscalation must be false", containerLabel)
@@ -733,8 +816,18 @@ func auditApphostDeployment(g *guard, object map[string]any, source string, poli
 		g.fail("%s must set CPU and memory requests and limits", containerLabel)
 	}
 	env := containerEnv(main)
-	if env["APPHOST_PRODUCTION"] != "true" {
-		g.fail("%s APPHOST_PRODUCTION must be true", containerLabel)
+	for _, name := range []string{"APPHOST_PRODUCTION", "APPHOST_S3_INSECURE"} {
+		if containerHasEnv(main, name) && env[name] != "false" {
+			g.fail("%s %s must be absent or false", containerLabel, name)
+		}
+	}
+	if env["PGSSLROOTCERT"] != "/etc/apphost/postgres/ca.crt" {
+		g.fail("%s PGSSLROOTCERT must be /etc/apphost/postgres/ca.crt", containerLabel)
+	}
+	for _, name := range []string{"APPHOST_PAGE_TOKEN_KEY_FILE", "APPHOST_ADMIN_TLS_CERT_FILE", "APPHOST_ADMIN_TLS_KEY_FILE"} {
+		if env[name] == "" {
+			g.fail("%s %s must be set", containerLabel, name)
+		}
 	}
 	if env["APPHOST_HEALTH_LISTEN"] != "$(POD_IP):9090" {
 		g.fail("%s APPHOST_HEALTH_LISTEN must be $(POD_IP):9090", containerLabel)
@@ -1265,6 +1358,19 @@ func containerEnv(container map[string]any) map[string]string {
 		env[scalarString(setting["name"])] = scalarString(setting["value"])
 	}
 	return env
+}
+
+// containerHasEnv distinguishes an absent optional boolean from an explicitly
+// empty value, which strconv does not interpret as false.
+func containerHasEnv(container map[string]any, name string) bool {
+	items, _ := container["env"].([]any)
+	for _, item := range items {
+		setting, ok := item.(map[string]any)
+		if ok && scalarString(setting["name"]) == name {
+			return true
+		}
+	}
+	return false
 }
 
 // mountsExpiringSAToken reports whether a pod spec mounts a projected

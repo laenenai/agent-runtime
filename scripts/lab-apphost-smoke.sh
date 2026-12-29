@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 lab_timeout_init
 umask 077
 
-KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
+KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/apphost-deployer.kubeconfig}"
 kube=(kubectl --kubeconfig "$KUBECONFIG" --request-timeout=20s)
 namespace=apphost-lab
 work="$PWD/build/lab/apphost"
@@ -42,9 +42,10 @@ for file in admin-ca.crt admin-client.crt admin-client.key; do
   fi
 done
 lb_ip="$(sed -n 's/.*lbipam\.cilium\.io\/ips: "\([^"]*\)".*/\1/p' deploy/k8s/apphost-lab/apphost-lb-ip.patch.yaml)"
-case "$lb_ip" in
-  ''|*TBD-homelab*) echo "lab apphost smoke: the LoadBalancer address is unset" >&2; exit 1 ;;
-esac
+if [ "$lb_ip" != "192.168.10.254" ]; then
+  echo "lab apphost smoke: the LoadBalancer address does not match 192.168.10.254" >&2
+  exit 1
+fi
 
 free_port() {
   lab_run 5s python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()'

@@ -77,8 +77,11 @@ The draft Architecture and API v1 decided one component per process and one bina
 
 ### PN55 apphost lab
 
-- `apphost` runs in its own `apphost-lab` namespace. Homelab Flux owns that namespace and the `apphost-lab-pg`, `apphost-lab-s3`, `openobserve-otlp` and `apphost-lab-hdm-tls` Secrets; this repository's manifests and deploy script reference them but never create or modify them. The deploy script owns and preserves `apphost-lab-page-key` and `apphost-lab-admin-tls`. Homelab also supplies the plain S3 settings, LoadBalancer address and NetworkPolicy CIDRs currently marked `TBD-homelab`.
+- `apphost` runs in its own `apphost-lab` namespace with `serve --dev-lab`, `APPHOST_PRODUCTION=false` and `APPHOST_S3_INSECURE=false`. Homelab Flux owns that namespace and the `apphost-lab-pg`, `apphost-lab-s3`, `openobserve-otlp` and `apphost-hdm-tls` Secrets; this repository's manifests and deploy script reference them but never create or modify them. The deploy script owns and preserves `apphost-lab-page-key` and `apphost-lab-admin-tls`.
+- Postgres uses `PGSSLROOTCERT=/etc/apphost/postgres/ca.crt` with the CA mounted from `apphost-lab-pg`. S3 uses the host-only TLS endpoint `s3.home.laenen.ai`, bucket `apphost-lab`, region `us-east-1` and Minio's path-style lookup. Egress permits cluster DNS, Postgres at `192.168.10.244:5432`, and TCP/443 to `0.0.0.0/0` for the host-named S3, OTLP and JWKS services.
 - The admin listener is ClusterIP-only, reached through a bounded `kubectl port-forward` by `scripts/lab-apphost-smoke.sh`. Its lab CA, server certificate and pinned `lab-lead` client certificate are generated once. Client and CA private keys stay local under `build/lab/apphost/` with mode 0600; only the pinned client certificate grants `hdm` publish, approve, stop and key administration.
+- The publicly trusted `apphost-hdm-tls` leaf is loaded at process start; file hot reload is not implemented. After homelab refreshes that Secret (approximately every 60 days), run `mise run lab:apphost:restart` to perform a bounded `kubectl rollout restart` and pick up the new leaf.
+- The LoadBalancer Service claims `192.168.10.254` only through `lbipam.cilium.io/ips`; `hdm.apphost.home.laenen.ai` resolves there.
 - The configured runtime JWKS URL is intentionally not published yet. Constructing the verifier performs no fetch, so startup and readiness do not depend on it; delivery calls fail closed until runtime↔apphost token integration arrives.
 
 ## Alternatives considered

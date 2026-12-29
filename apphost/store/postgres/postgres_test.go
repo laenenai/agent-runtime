@@ -41,6 +41,24 @@ func TestConfigNoSecretLeaksInAnyRendering(t *testing.T) {
 	apphosttest.RendersOnlyARedactionMarker(t, cfg)
 }
 
+func TestParsePoolConfigHonoursPGSSLROOTCERT(t *testing.T) {
+	certPEM, _, _ := apphosttest.NewCert(t, "192.168.10.244")
+	caPath := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(caPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write test Postgres CA: %v", err)
+	}
+	t.Setenv("PGSSLROOTCERT", caPath)
+	poolConfig, err := parsePoolConfig(Config{DSN: apphostconfig.NewDSN(
+		"postgres://apphost:test-password@192.168.10.244:5432/apphost?sslmode=verify-full",
+	)})
+	if err != nil {
+		t.Fatalf("parsePoolConfig: %v", err)
+	}
+	if poolConfig.ConnConfig.TLSConfig == nil || poolConfig.ConnConfig.TLSConfig.RootCAs == nil {
+		t.Fatal("PGSSLROOTCERT did not populate the pgx TLS RootCAs")
+	}
+}
+
 func TestMigrationsApplyForwardOnFreshDatabase(t *testing.T) {
 	s := openTestStore(t, false)
 	if err := s.Migrate(t.Context()); err != nil {

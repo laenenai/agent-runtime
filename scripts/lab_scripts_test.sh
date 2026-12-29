@@ -674,7 +674,7 @@ if ! mise exec -- go run ./scripts/labguards commands \
   scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh \
   scripts/lab-finalize-measure.sh scripts/lab-runtime-build-push.sh scripts/lab-runtime-deploy.sh \
   scripts/lab-apphost-build-push.sh scripts/lab-apphost-deploy.sh scripts/lab-apphost-smoke.sh \
-  scripts/lib/lab-deploy.sh; then
+  scripts/lab-apphost-restart.sh scripts/lib/lab-deploy.sh; then
   err 'a kubectl, docker or buildx invocation lacks its own timeout'
 fi
 
@@ -683,6 +683,7 @@ apphost_lab_dir=deploy/k8s/apphost-lab
 apphost_build=scripts/lab-apphost-build-push.sh
 apphost_deploy=scripts/lab-apphost-deploy.sh
 apphost_smoke=scripts/lab-apphost-smoke.sh
+apphost_restart=scripts/lab-apphost-restart.sh
 apphost_lab_manifest="$test_work/apphost-lab-rendered.yaml"
 if ! kubectl kustomize "$apphost_lab_dir" > "$apphost_lab_manifest"; then
   err 'could not render the apphost-lab manifests offline'
@@ -691,10 +692,11 @@ else
   if mise exec -- go run ./scripts/labguards manifest "$apphost_lab_manifest" "$apphost_lab_dir" > "$apphost_guard_out" 2>&1; then
     :
   else
-    # A fresh checkout intentionally carries only the image, homelab-value and
-    # generated-admin-pin placeholders. Every other violation is a real defect.
-    apphost_guard_expected="$(grep -E 'image is not digest-pinned|forbidden setting (TBD-homelab|@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@)' "$apphost_guard_out" || true)"
-    apphost_guard_other="$(grep -vE 'image is not digest-pinned|forbidden setting (TBD-homelab|@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@)' "$apphost_guard_out" | grep -v '^exit status ' || true)"
+    # A fresh checkout intentionally carries only the image and generated-admin-
+    # pin placeholders. Homelab values are real, and every other violation is a
+    # real defect.
+    apphost_guard_expected="$(grep -E 'image is not digest-pinned|forbidden setting @APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@' "$apphost_guard_out" || true)"
+    apphost_guard_other="$(grep -vE 'image is not digest-pinned|forbidden setting @APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@' "$apphost_guard_out" | grep -v '^exit status ' || true)"
     if [ -z "$apphost_guard_expected" ] || [ -n "$apphost_guard_other" ]; then
       err "apphost-lab manifests violate invariants beyond their declared placeholders: $(cat "$apphost_guard_out")"
     fi
@@ -742,7 +744,7 @@ for text in \
   'umask 077' \
   'namespace=apphost-lab' \
   'build/lab/apphost' \
-  'require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-lab-hdm-tls' \
+  'require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-hdm-tls' \
   'lab_ensure_generated_secret apphost-lab-page-key page-token.key' \
   'require_group apphost-lab-admin-tls' \
   'openssl rand -out "$secret_work/page-token.key" 32' \
@@ -761,7 +763,7 @@ forbid_literal "$apphost_deploy" 'apply -f "$rendered"'
 for text in \
   'create_secret apphost-lab-pg' \
   'create_secret apphost-lab-s3' \
-  'create_secret apphost-lab-hdm-tls' \
+  'create_secret apphost-hdm-tls' \
   'create_secret openobserve-otlp' \
   'apply -f deploy/k8s/apphost-lab/namespace' \
   'delete namespace' \
@@ -786,7 +788,12 @@ for text in \
   '--output /dev/null'; do
   require_literal "$apphost_smoke" "$text"
 done
-for file in "$apphost_build" "$apphost_deploy" "$apphost_smoke"; do
+for text in '*TBD-homelab*' 'loadBalancerIP'; do
+  forbid_literal "$apphost_smoke" "$text"
+done
+for file in "$apphost_build" "$apphost_deploy" "$apphost_smoke" "$apphost_restart"; do
+  # shellcheck disable=SC2016
+  require_literal "$file" 'KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/apphost-deployer.kubeconfig}"'
   if [ ! -x "$file" ]; then
     err "$file is not executable (mode 100755 required)"
   fi
@@ -794,9 +801,38 @@ for file in "$apphost_build" "$apphost_deploy" "$apphost_smoke"; do
     err "$file is not shellcheck clean"
   fi
 done
-for task in 'lab:apphost:build-push' 'lab:apphost:deploy' 'lab:apphost:smoke'; do
+for text in 'rollout restart deployment/apphost' 'rollout status deployment/apphost' 'namespace=apphost-lab'; do
+  require_literal "$apphost_restart" "$text"
+done
+for text in 'create_secret apphost-lab-s3' 'patch secret apphost-lab-s3' 'delete secret apphost-hdm-tls'; do
+  forbid_literal "$apphost_restart" "$text"
+done
+for task in 'lab:apphost:build-push' 'lab:apphost:deploy' 'lab:apphost:smoke' 'lab:apphost:restart'; do
   require_literal mise.toml "$task"
 done
+
+apphost_bad_default="$test_work/lab-apphost-bad-default.sh"
+sed 's#apphost-deployer\.kubeconfig#kubeconfig#' "$apphost_deploy" > "$apphost_bad_default"
+set +e
+apphost_bad_default_output="$(mise exec -- go run ./scripts/labguards commands "$apphost_bad_default" 2>&1)"
+apphost_bad_default_status=$?
+set -e
+if [ "$apphost_bad_default_status" -eq 0 ] || [[ "$apphost_bad_default_output" != *'scoped apphost-deployer kubeconfig'* ]]; then
+  err 'a script with the unscoped apphost kubeconfig default was not refused correctly'
+fi
+
+apphost_secret_mutation="$test_work/lab-apphost-secret-mutation.sh"
+cp "$apphost_deploy" "$apphost_secret_mutation"
+cat >> "$apphost_secret_mutation" <<'EOF'
+lab_run 30s "${kube[@]}" -n "$namespace" patch secret apphost-lab-s3 --type merge -p '{}'
+EOF
+set +e
+apphost_secret_mutation_output="$(mise exec -- go run ./scripts/labguards commands "$apphost_secret_mutation" 2>&1)"
+apphost_secret_mutation_status=$?
+set -e
+if [ "$apphost_secret_mutation_status" -eq 0 ] || [[ "$apphost_secret_mutation_output" != *'homelab-owned Secret'* ]]; then
+  err 'a script that patches apphost-lab-s3 was not refused'
+fi
 
 # The deploy preflight and generate-only-if-missing decisions execute the real
 # shared helpers against the kubectl stub above. No cluster or real key is used.
@@ -822,13 +858,13 @@ umask 077
 # Every homelab-owned Secret must exist before the deploy can proceed; only
 # existence is probed, never a Secret value.
 touch "$state/apphost-lab-pg" "$state/apphost-lab-s3" \
-  "$state/openobserve-otlp" "$state/apphost-lab-hdm-tls"
-if ! require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-lab-hdm-tls; then
+  "$state/openobserve-otlp" "$state/apphost-hdm-tls"
+if ! require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-hdm-tls; then
   echo 'apphost helper probe: complete homelab Secret inventory was refused' >&2
   exit 1
 fi
 rm "$state/apphost-lab-s3"
-if require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-lab-hdm-tls >/dev/null 2>&1; then
+if require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-hdm-tls >/dev/null 2>&1; then
   echo 'apphost helper probe: a missing homelab Secret was accepted' >&2
   exit 1
 fi

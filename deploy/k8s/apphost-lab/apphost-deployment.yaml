@@ -74,7 +74,7 @@ spec:
           args: ["serve", "--dev-lab"]
           env:
             - name: APPHOST_PRODUCTION
-              value: "true"
+              value: "false"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -95,6 +95,8 @@ spec:
                 secretKeyRef:
                   name: apphost-lab-pg
                   key: database_url
+            - name: PGSSLROOTCERT
+              value: /etc/apphost/postgres/ca.crt
             - name: APPHOST_ADMIN_TLS_CERT_FILE
               value: /etc/apphost/admin-tls/tls.crt
             - name: APPHOST_ADMIN_TLS_KEY_FILE
@@ -103,6 +105,8 @@ spec:
               value: s3
             - name: APPHOST_S3_CREDENTIALS_FILE
               value: /etc/apphost/s3/credentials.json
+            - name: APPHOST_S3_INSECURE
+              value: "false"
             - name: APPHOST_PAGE_TOKEN_KEY_FILE
               value: /etc/apphost/page-key/page-token.key
             - name: APPHOST_MAX_CONCURRENT_BUNDLES
@@ -115,6 +119,7 @@ spec:
             # Homelab Flux owns this Secret. The deploy checks existence only.
             - secretRef:
                 name: openobserve-otlp
+                optional: true
           ports:
             - name: https
               containerPort: 8443
@@ -187,7 +192,7 @@ spec:
                 path: ca.crt
         - name: hdm-tls
           secret:
-            secretName: apphost-lab-hdm-tls
+            secretName: apphost-hdm-tls
             items:
               - key: tls.crt
                 path: tls.crt

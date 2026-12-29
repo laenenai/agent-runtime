@@ -72,7 +72,7 @@ spec:
           args: ["serve", "--dev-lab"]
           env:
             - name: APPHOST_PRODUCTION
-              value: "true"
+              value: "false"
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -92,6 +92,8 @@ spec:
                 secretKeyRef:
                   name: apphost-lab-pg
                   key: database_url
+            - name: PGSSLROOTCERT
+              value: /etc/apphost/postgres/ca.crt
             - name: APPHOST_ADMIN_TLS_CERT_FILE
               value: /etc/apphost/admin-tls/tls.crt
             - name: APPHOST_ADMIN_TLS_KEY_FILE
@@ -100,6 +102,8 @@ spec:
               value: s3
             - name: APPHOST_S3_CREDENTIALS_FILE
               value: /etc/apphost/s3/credentials.json
+            - name: APPHOST_S3_INSECURE
+              value: "false"
             - name: APPHOST_PAGE_TOKEN_KEY_FILE
               value: /etc/apphost/page-key/page-token.key
           envFrom:
@@ -107,6 +111,7 @@ spec:
                 name: apphost-s3
             - secretRef:
                 name: openobserve-otlp
+                optional: true
           ports:
             - name: https
               containerPort: 8443
@@ -138,7 +143,7 @@ spec:
             - name: config
               mountPath: /etc/apphost/config
             - name: pg
-              mountPath: /etc/apphost/pg
+              mountPath: /etc/apphost/postgres
             - name: hdm-tls
               mountPath: /etc/apphost/hdm-tls
             - name: admin-tls
@@ -156,7 +161,7 @@ spec:
             secretName: apphost-lab-pg
         - name: hdm-tls
           secret:
-            secretName: apphost-lab-hdm-tls
+            secretName: apphost-hdm-tls
         - name: admin-tls
           secret:
             secretName: apphost-lab-admin-tls
@@ -194,8 +199,12 @@ spec:
         - port: 9090
   egress:
     - to:
-        - ipBlock:
-            cidr: 10.96.0.10/32
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - port: 53
           protocol: UDP
@@ -203,12 +212,12 @@ spec:
           protocol: TCP
     - to:
         - ipBlock:
-            cidr: 192.168.10.0/24
+            cidr: 192.168.10.244/32
       ports:
         - port: 5432
     - to:
         - ipBlock:
-            cidr: 192.168.10.0/24
+            cidr: 0.0.0.0/0
       ports:
         - port: 443
 `
@@ -219,9 +228,9 @@ metadata:
   name: apphost-s3
   namespace: apphost-lab
 data:
-  APPHOST_S3_ENDPOINT: s3.home.laenen.ai:443
+  APPHOST_S3_ENDPOINT: s3.home.laenen.ai
   APPHOST_S3_BUCKET: apphost-lab
-  APPHOST_S3_REGION: home
+  APPHOST_S3_REGION: us-east-1
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -272,6 +281,16 @@ func TestApphostLabGuardAcceptsConformingTree(t *testing.T) {
 	renderedPath, manifestDir := manifestTree(t, apphostLabRendered, apphostLabRaw())
 	if err := checkManifest(renderedPath, manifestDir); err != nil {
 		t.Fatalf("checkManifest on the conforming apphost-lab tree = %v, want nil", err)
+	}
+}
+
+func TestApphostLabGuardAllowsNonProductionSettingsAbsent(t *testing.T) {
+	t.Parallel()
+	rendered := mutateApphostLab("            - name: APPHOST_PRODUCTION\n              value: \"false\"\n", "")
+	rendered = strings.Replace(rendered, "            - name: APPHOST_S3_INSECURE\n              value: \"false\"\n", "", 1)
+	renderedPath, manifestDir := manifestTree(t, rendered, apphostLabRaw())
+	if err := checkManifest(renderedPath, manifestDir); err != nil {
+		t.Fatalf("checkManifest with optional non-production settings absent = %v, want nil", err)
 	}
 }
 
@@ -347,6 +366,26 @@ func TestApphostLabGuardFailsOnEveryMutation(t *testing.T) {
 			want:     "Deployment/apphost seccompProfile.type must be RuntimeDefault",
 		},
 		{
+			name:     "seccomp missing",
+			rendered: mutateApphostLab("        seccompProfile:\n          type: RuntimeDefault\n", ""),
+			want:     "Deployment/apphost seccompProfile.type must be RuntimeDefault",
+		},
+		{
+			name:     "Job without seccomp",
+			rendered: apphostLabRendered + "---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: smoke\n  namespace: apphost-lab\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      containers: []\n",
+			want:     "Job/smoke seccompProfile.type must be RuntimeDefault",
+		},
+		{
+			name:     "hostPath volume",
+			rendered: mutateApphostLab("      volumes:\n", "      volumes:\n        - name: host\n          hostPath:\n            path: /var/run\n"),
+			want:     "Deployment/apphost volume/host uses forbidden hostPath",
+		},
+		{
+			name:     "hostPort",
+			rendered: mutateApphostLab("              containerPort: 8443\n", "              containerPort: 8443\n              hostPort: 18443\n"),
+			want:     "Deployment/apphost container/apphost port/https uses forbidden hostPort",
+		},
+		{
 			name:     "privilege escalation",
 			rendered: mutateApphostLab("allowPrivilegeEscalation: false", "allowPrivilegeEscalation: true"),
 			want:     "Deployment/apphost container/apphost allowPrivilegeEscalation must be false",
@@ -392,9 +431,49 @@ func TestApphostLabGuardFailsOnEveryMutation(t *testing.T) {
 			want:     "Deployment/apphost container/apphost APPHOST_HEALTH_LISTEN must be $(POD_IP):9090",
 		},
 		{
-			name:     "production mode disabled",
-			rendered: mutateApphostLab("- name: APPHOST_PRODUCTION\n              value: \"true\"", "- name: APPHOST_PRODUCTION\n              value: \"false\""),
-			want:     "Deployment/apphost container/apphost APPHOST_PRODUCTION must be true",
+			name:     "dev-lab flag missing",
+			rendered: mutateApphostLab(`args: ["serve", "--dev-lab"]`, `args: ["serve"]`),
+			want:     "Deployment/apphost container/apphost args must be exactly serve --dev-lab",
+		},
+		{
+			name:     "production mode enabled",
+			rendered: mutateApphostLab("- name: APPHOST_PRODUCTION\n              value: \"false\"", "- name: APPHOST_PRODUCTION\n              value: \"true\""),
+			want:     "Deployment/apphost container/apphost APPHOST_PRODUCTION must be absent or false",
+		},
+		{
+			name:     "production mode empty",
+			rendered: mutateApphostLab("- name: APPHOST_PRODUCTION\n              value: \"false\"", "- name: APPHOST_PRODUCTION\n              value: \"\""),
+			want:     "Deployment/apphost container/apphost APPHOST_PRODUCTION must be absent or false",
+		},
+		{
+			name:     "insecure S3 enabled",
+			rendered: mutateApphostLab("- name: APPHOST_S3_INSECURE\n              value: \"false\"", "- name: APPHOST_S3_INSECURE\n              value: \"true\""),
+			want:     "Deployment/apphost container/apphost APPHOST_S3_INSECURE must be absent or false",
+		},
+		{
+			name:     "Postgres CA environment missing",
+			rendered: mutateApphostLab("            - name: PGSSLROOTCERT\n              value: /etc/apphost/postgres/ca.crt\n", ""),
+			want:     "Deployment/apphost container/apphost PGSSLROOTCERT must be /etc/apphost/postgres/ca.crt",
+		},
+		{
+			name:     "page key file missing",
+			rendered: mutateApphostLab("            - name: APPHOST_PAGE_TOKEN_KEY_FILE\n              value: /etc/apphost/page-key/page-token.key\n", ""),
+			want:     "Deployment/apphost container/apphost APPHOST_PAGE_TOKEN_KEY_FILE must be set",
+		},
+		{
+			name:     "admin TLS certificate file missing",
+			rendered: mutateApphostLab("            - name: APPHOST_ADMIN_TLS_CERT_FILE\n              value: /etc/apphost/admin-tls/tls.crt\n", ""),
+			want:     "Deployment/apphost container/apphost APPHOST_ADMIN_TLS_CERT_FILE must be set",
+		},
+		{
+			name:     "admin TLS key file missing",
+			rendered: mutateApphostLab("            - name: APPHOST_ADMIN_TLS_KEY_FILE\n              value: /etc/apphost/admin-tls/tls.key\n", ""),
+			want:     "Deployment/apphost container/apphost APPHOST_ADMIN_TLS_KEY_FILE must be set",
+		},
+		{
+			name:     "wrong app TLS Secret",
+			rendered: mutateApphostLab("secretName: apphost-hdm-tls", "secretName: apphost-lab-hdm-tls"),
+			want:     "references a Secret that is not on the apphost-lab reference allow-list",
 		},
 		{
 			name:     "readiness probe lost",
@@ -417,8 +496,18 @@ func TestApphostLabGuardFailsOnEveryMutation(t *testing.T) {
 			want:     "references an env-only Secret as a volume",
 		},
 		{
+			name:     "LoadBalancerIP instead of annotation",
+			rendered: mutateApphostLab("spec:\n  type: LoadBalancer", "spec:\n  loadBalancerIP: 192.168.10.254\n  type: LoadBalancer"),
+			want:     "sets the deprecated spec.loadBalancerIP",
+		},
+		{
+			name:     "wrong S3 region",
+			rendered: mutateApphostLab("APPHOST_S3_REGION: us-east-1", "APPHOST_S3_REGION: home"),
+			want:     "ConfigMap/apphost-s3 APPHOST_S3_REGION must be us-east-1",
+		},
+		{
 			name:     "S3 placeholder remains",
-			rendered: mutateApphostLab("s3.home.laenen.ai:443", "TBD-homelab"),
+			rendered: mutateApphostLab("s3.home.laenen.ai", "TBD-homelab"),
 			want:     "forbidden setting TBD-homelab",
 		},
 		{
@@ -428,7 +517,7 @@ func TestApphostLabGuardFailsOnEveryMutation(t *testing.T) {
 		},
 		{
 			name:     "network CIDR placeholder remains",
-			rendered: mutateApphostLab("10.96.0.10/32", "TBD-homelab"),
+			rendered: mutateApphostLab("192.168.10.244/32", "TBD-homelab"),
 			want:     "forbidden setting TBD-homelab",
 		},
 		{

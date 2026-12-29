@@ -1,7 +1,7 @@
 # Only the public app listener is open to arbitrary sources. Administration is
 # restricted to explicitly labelled in-namespace client pods; kubelet health
-# traffic is restricted to the node CIDR. Egress names only apphost's required
-# dependencies. Homelab must replace every CIDR placeholder before deployment.
+# traffic is restricted to the PN55 node CIDR. Egress reaches cluster DNS,
+# Postgres, and TLS-only S3, OTLP and JWKS endpoints.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -28,45 +28,36 @@ spec:
     - from:
         # Kubelet/node source CIDR.
         - ipBlock:
-            cidr: TBD-homelab
+            cidr: 192.168.10.0/24
       ports:
         - port: 9090
           protocol: TCP
   egress:
     - to:
-        # Cluster DNS service CIDR.
-        - ipBlock:
-            cidr: TBD-homelab
+        # kube-dns in kube-system, on both DNS transports.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - port: 53
           protocol: UDP
         - port: 53
           protocol: TCP
     - to:
-        # CNPG Postgres endpoint CIDR.
+        # The homelab Postgres listener uses sslmode=verify-full and its own CA.
         - ipBlock:
-            cidr: TBD-homelab
+            cidr: 192.168.10.244/32
       ports:
         - port: 5432
           protocol: TCP
     - to:
-        # SeaweedFS S3 endpoint CIDR.
+        # S3, OTLP and runtime JWKS all use TLS on 443. Egress to any TCP/443
+        # destination is acceptable for these host-named external services.
         - ipBlock:
-            cidr: TBD-homelab
-      ports:
-        - port: 443
-          protocol: TCP
-    - to:
-        # OpenObserve OTLP endpoint CIDR.
-        - ipBlock:
-            cidr: TBD-homelab
-      ports:
-        - port: 443
-          protocol: TCP
-    - to:
-        # Runtime JWKS endpoint CIDR; calls fail closed while it is unpublished.
-        - ipBlock:
-            cidr: TBD-homelab
+            cidr: 0.0.0.0/0
       ports:
         - port: 443
           protocol: TCP

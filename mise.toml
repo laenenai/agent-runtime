@@ -186,6 +186,10 @@ run = "bash scripts/lab-apphost-deploy.sh"
 description = "Check apphost readiness, pinned admin mTLS and public SNI through bounded port-forwards."
 run = "bash scripts/lab-apphost-smoke.sh"
 
+[tasks."lab:apphost:restart"]
+description = "Restart apphost after homelab renews apphost-hdm-tls; certificates are loaded only at start."
+run = "bash scripts/lab-apphost-restart.sh"
+
 [tasks."observe:verify"]
 description = "Send one Kin-style message through the dev stack and verify its telemetry reached our OpenObserve (and, with OBSERVE_FORWARD_KIN=1, that the same trace reached Kin's, read-only)."
 run = "bash scripts/observe-verify.sh"

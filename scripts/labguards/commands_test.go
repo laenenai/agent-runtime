@@ -217,6 +217,49 @@ func TestCommandBoundsHardErrorOnMissingScript(t *testing.T) {
 	}
 }
 
+func TestApphostScriptsRequireScopedDeployerKubeconfig(t *testing.T) {
+	t.Parallel()
+	paths := scriptTree(t, script{name: "lab-apphost-deploy.sh", content: `KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
+`})
+	err := checkCommandBounds(paths)
+	if err == nil || !strings.Contains(err.Error(), "scoped apphost-deployer kubeconfig") {
+		t.Fatalf("checkCommandBounds accepted the unscoped apphost default = %v", err)
+	}
+}
+
+func TestApphostScriptsRefuseHomelabSecretMutations(t *testing.T) {
+	t.Parallel()
+	constKubeconfig := "KUBECONFIG=\"${KUBECONFIG:-$HOME/.talos/pn55/apphost-deployer.kubeconfig}\"\n"
+	for _, tc := range []struct {
+		name    string
+		command string
+	}{
+		{name: "kubectl patch", command: `lab_run 30s kubectl -n apphost-lab patch secret apphost-lab-s3 --type merge -p '{}'`},
+		{name: "helper create", command: "create_secret apphost-lab-pg"},
+		{name: "kubectl delete", command: "lab_run 30s kubectl -n apphost-lab delete secret apphost-hdm-tls"},
+		{name: "kubectl create", command: "lab_run 30s kubectl -n apphost-lab create secret generic openobserve-otlp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			paths := scriptTree(t, script{name: "lab-apphost-mutation.sh", content: constKubeconfig + tc.command + "\n"})
+			err := checkCommandBounds(paths)
+			if err == nil || !strings.Contains(err.Error(), "homelab-owned Secret") {
+				t.Fatalf("checkCommandBounds accepted %q = %v", tc.command, err)
+			}
+		})
+	}
+}
+
+func TestApphostScriptsAllowHomelabSecretExistenceChecks(t *testing.T) {
+	t.Parallel()
+	paths := scriptTree(t, script{name: "lab-apphost-deploy.sh", content: `KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/apphost-deployer.kubeconfig}"
+require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-hdm-tls
+`})
+	if err := checkCommandBounds(paths); err != nil {
+		t.Fatalf("checkCommandBounds refused existence-only checks = %v", err)
+	}
+}
+
 func TestLogicalLines(t *testing.T) {
 	t.Parallel()
 	lines := logicalLines("# comment\nlab_run 30s docker build \\\n  --push\necho done\n")

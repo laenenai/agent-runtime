@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -24,6 +25,13 @@ var labRunRE = regexp.MustCompile(`\blab_run[ \t\n\v\f\r]+[^ \t\n\v\f\r]+`)
 // their own calls.
 var builtinBoundRE = regexp.MustCompile(`--(?:request-timeout|timeout)=`)
 
+const apphostDeployerKubeconfigDefault = `KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/apphost-deployer.kubeconfig}"`
+
+var (
+	apphostHomelabSecrets = [...]string{"apphost-lab-pg", "apphost-lab-s3", "openobserve-otlp", "apphost-hdm-tls"}
+	secretMutationStepRE  = regexp.MustCompile(`\b(?:annotate|apply|create|create_secret|delete|edit|lab_ensure_generated_secret|patch|replace|set)\b`)
+)
+
 // checkCommandBounds audits each lab script in paths. Every kubectl, docker
 // or buildx step must carry its own deadline: a lab_run wrapper, or the
 // command's built-in timeout flag. The steps of a pipeline and the branches of
@@ -37,6 +45,7 @@ func checkCommandBounds(paths []string) error {
 		if err != nil {
 			return fmt.Errorf("read %s: %w", file, err)
 		}
+		auditApphostScriptIdentity(&g, file, string(data))
 		for _, logical := range logicalLines(string(data)) {
 			for _, segment := range segmentSplitRE.Split(logical.command, -1) {
 				step := trimShellBlank(segment)
@@ -62,6 +71,29 @@ func checkCommandBounds(paths []string) error {
 		}
 	}
 	return g.err()
+}
+
+// auditApphostScriptIdentity holds every apphost script to the restricted
+// deployer identity and refuses direct or helper-mediated writes to the four
+// homelab-owned Secrets. Existence checks through get remain permitted.
+func auditApphostScriptIdentity(g *guard, file, content string) {
+	if !strings.HasPrefix(path.Base(file), "lab-apphost-") {
+		return
+	}
+	if !strings.Contains(content, apphostDeployerKubeconfigDefault) {
+		g.fail("%s: apphost scripts must default to the scoped apphost-deployer kubeconfig", file)
+	}
+	for _, logical := range logicalLines(content) {
+		if !secretMutationStepRE.MatchString(logical.command) {
+			continue
+		}
+		for _, name := range apphostHomelabSecrets {
+			if strings.Contains(logical.command, name) {
+				g.fail("%s:%d: apphost scripts may only existence-check a homelab-owned Secret, never mutate it", file, logical.number)
+				break
+			}
+		}
+	}
 }
 
 // logicalLine is one shell command with the number of the physical line it

@@ -52,8 +52,9 @@ type Store struct {
 	queries *db.Queries
 }
 
-// Open connects a pool and verifies it with Ping. MaxConns defaults to ten.
-func Open(ctx context.Context, cfg Config) (*Store, error) {
+// parsePoolConfig uses pgx's libpq-compatible environment fallback, including
+// PGSSLROOTCERT, without exposing the DSN. MaxConns defaults to ten.
+func parsePoolConfig(cfg Config) (*pgxpool.Config, error) {
 	poolConfig, err := pgxpool.ParseConfig(cfg.DSN.Reveal())
 	if err != nil {
 		return nil, unavailable("parse configuration")
@@ -65,6 +66,15 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		cfg.MaxConns = 10
 	}
 	poolConfig.MaxConns = cfg.MaxConns
+	return poolConfig, nil
+}
+
+// Open connects a pool and verifies it with Ping. MaxConns defaults to ten.
+func Open(ctx context.Context, cfg Config) (*Store, error) {
+	poolConfig, err := parsePoolConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
 		return nil, unavailable("open pool")

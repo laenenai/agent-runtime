@@ -11,7 +11,10 @@ cd "$(dirname "$0")/.."
 . scripts/lab-zot-login.sh
 lab_timeout_init
 
-KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
+KUBECONFIG="${KUBECONFIG:-$HOME/.talos/pn55/apphost-deployer.kubeconfig}"
+# The shared in-cluster builder belongs to the runtime lab, not apphost-lab.
+# Keep builder traffic on that existing identity and configuration path.
+runtime_kubeconfig="${RUNTIME_KUBECONFIG:-$HOME/.talos/pn55/kubeconfig}"
 registry=zot.home.laenen.ai/agent-runtime
 tag=lab-r1
 work="$PWD/build/lab/apphost"
@@ -19,14 +22,18 @@ manifests=deploy/k8s/apphost-lab
 mkdir -p "$work/meta"
 
 if [ ! -s "$KUBECONFIG" ]; then
-  echo "lab apphost build: kubeconfig is missing" >&2
+  echo "lab apphost build: apphost deployer kubeconfig is missing" >&2
+  exit 1
+fi
+if [ ! -s "$runtime_kubeconfig" ]; then
+  echo "lab apphost build: runtime builder kubeconfig is missing" >&2
   exit 1
 fi
 for tool in docker jq kubectl; do
   command -v "$tool" >/dev/null 2>&1 || { echo "lab apphost build: $tool is required" >&2; exit 1; }
 done
-kube=(kubectl --kubeconfig "$KUBECONFIG" --request-timeout=20s)
-buildx=(env KUBECONFIG="$KUBECONFIG" docker buildx build --builder pn55-lab --platform linux/amd64)
+kube=(kubectl --kubeconfig "$runtime_kubeconfig" --request-timeout=20s)
+buildx=(env KUBECONFIG="$runtime_kubeconfig" docker buildx build --builder pn55-lab --platform linux/amd64)
 
 logged_in=0
 cleanup() {
@@ -38,7 +45,7 @@ trap cleanup EXIT
 
 # The shared builder belongs to scripts/lab-build-push.sh. Use it read-only and
 # refuse to substitute a local, emulated or different-configuration builder.
-if ! lab_run 2m env KUBECONFIG="$KUBECONFIG" docker buildx inspect pn55-lab >/dev/null 2>&1; then
+if ! lab_run 2m env KUBECONFIG="$runtime_kubeconfig" docker buildx inspect pn55-lab >/dev/null 2>&1; then
   echo 'lab apphost build: run scripts/lab-build-push.sh first (it owns the builder)' >&2
   exit 1
 fi
