@@ -682,6 +682,11 @@ func auditRestrictedApphostPods(g *guard, object map[string]any, source string, 
 		return
 	}
 	label := source + ": " + scalarString(object["kind"]) + "/" + objectName(object)
+	for _, name := range []string{"hostNetwork", "hostPID", "hostIPC"} {
+		if pod[name] == true {
+			g.fail("%s %s must not be true", label, name)
+		}
+	}
 	podSecurity, _ := pod["securityContext"].(map[string]any)
 	if podSecurity["runAsNonRoot"] != true {
 		g.fail("%s runAsNonRoot must be true", label)
@@ -706,6 +711,18 @@ func auditRestrictedApphostPods(g *guard, object map[string]any, source string, 
 			}
 			containerLabel := label + " container/" + scalarString(container["name"])
 			security, _ := container["securityContext"].(map[string]any)
+			if security["runAsNonRoot"] == false {
+				g.fail("%s runAsNonRoot must not be false", containerLabel)
+			}
+			if rawSeccomp, present := security["seccompProfile"]; present {
+				seccomp, _ := rawSeccomp.(map[string]any)
+				if scalarString(seccomp["type"]) != "RuntimeDefault" {
+					g.fail("%s seccompProfile.type must be RuntimeDefault", containerLabel)
+				}
+			}
+			if security["privileged"] == true {
+				g.fail("%s privileged must not be true", containerLabel)
+			}
 			if security["allowPrivilegeEscalation"] != false {
 				g.fail("%s allowPrivilegeEscalation must be false", containerLabel)
 			}

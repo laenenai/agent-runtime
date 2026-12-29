@@ -371,6 +371,36 @@ func TestApphostLabGuardFailsOnEveryMutation(t *testing.T) {
 			want:     "Deployment/apphost seccompProfile.type must be RuntimeDefault",
 		},
 		{
+			name:     "container runAsNonRoot override",
+			rendered: mutateApphostLab("          securityContext:\n            allowPrivilegeEscalation: false", "          securityContext:\n            runAsNonRoot: false\n            allowPrivilegeEscalation: false"),
+			want:     "Deployment/apphost container/apphost runAsNonRoot must not be false",
+		},
+		{
+			name:     "container seccomp override",
+			rendered: mutateApphostLab("          securityContext:\n            allowPrivilegeEscalation: false", "          securityContext:\n            seccompProfile:\n              type: Unconfined\n            allowPrivilegeEscalation: false"),
+			want:     "Deployment/apphost container/apphost seccompProfile.type must be RuntimeDefault",
+		},
+		{
+			name:     "privileged container",
+			rendered: mutateApphostLab("          securityContext:\n            allowPrivilegeEscalation: false", "          securityContext:\n            privileged: true\n            allowPrivilegeEscalation: false"),
+			want:     "Deployment/apphost container/apphost privileged must not be true",
+		},
+		{
+			name:     "host network namespace",
+			rendered: mutateApphostLab("      terminationGracePeriodSeconds: 20\n", "      terminationGracePeriodSeconds: 20\n      hostNetwork: true\n"),
+			want:     "Deployment/apphost hostNetwork must not be true",
+		},
+		{
+			name:     "host PID namespace",
+			rendered: mutateApphostLab("      terminationGracePeriodSeconds: 20\n", "      terminationGracePeriodSeconds: 20\n      hostPID: true\n"),
+			want:     "Deployment/apphost hostPID must not be true",
+		},
+		{
+			name:     "host IPC namespace",
+			rendered: mutateApphostLab("      terminationGracePeriodSeconds: 20\n", "      terminationGracePeriodSeconds: 20\n      hostIPC: true\n"),
+			want:     "Deployment/apphost hostIPC must not be true",
+		},
+		{
 			name:     "Job without seccomp",
 			rendered: apphostLabRendered + "---\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: smoke\n  namespace: apphost-lab\nspec:\n  template:\n    spec:\n      securityContext:\n        runAsNonRoot: true\n      containers: []\n",
 			want:     "Job/smoke seccompProfile.type must be RuntimeDefault",
