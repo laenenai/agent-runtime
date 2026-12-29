@@ -174,6 +174,18 @@ run = "images/build.sh"
 description = "End-to-end smoke test against a running dev stack (see README)."
 run = "bash scripts/smoke.sh"
 
+[tasks."lab:apphost:build-push"]
+description = "Build and push apphost's linux/amd64 lab image through PN55 BuildKit, then pin its digest."
+run = "bash scripts/lab-apphost-build-push.sh"
+
+[tasks."lab:apphost:deploy"]
+description = "Guard and deploy apphost-lab without changing homelab-owned Secrets or namespace objects."
+run = "bash scripts/lab-apphost-deploy.sh"
+
+[tasks."lab:apphost:smoke"]
+description = "Check apphost readiness, pinned admin mTLS and public SNI through bounded port-forwards."
+run = "bash scripts/lab-apphost-smoke.sh"
+
 [tasks."observe:verify"]
 description = "Send one Kin-style message through the dev stack and verify its telemetry reached our OpenObserve (and, with OBSERVE_FORWARD_KIN=1, that the same trace reached Kin's, read-only)."
 run = "bash scripts/observe-verify.sh"

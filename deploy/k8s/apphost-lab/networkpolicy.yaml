@@ -1,0 +1,72 @@
+# Only the public app listener is open to arbitrary sources. Administration is
+# restricted to explicitly labelled in-namespace client pods; kubelet health
+# traffic is restricted to the node CIDR. Egress names only apphost's required
+# dependencies. Homelab must replace every CIDR placeholder before deployment.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: apphost
+  namespace: apphost-lab
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: apphost
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - port: 8443
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: apphost-admin-client
+      ports:
+        - port: 9443
+          protocol: TCP
+    - from:
+        # Kubelet/node source CIDR.
+        - ipBlock:
+            cidr: TBD-homelab
+      ports:
+        - port: 9090
+          protocol: TCP
+  egress:
+    - to:
+        # Cluster DNS service CIDR.
+        - ipBlock:
+            cidr: TBD-homelab
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        # CNPG Postgres endpoint CIDR.
+        - ipBlock:
+            cidr: TBD-homelab
+      ports:
+        - port: 5432
+          protocol: TCP
+    - to:
+        # SeaweedFS S3 endpoint CIDR.
+        - ipBlock:
+            cidr: TBD-homelab
+      ports:
+        - port: 443
+          protocol: TCP
+    - to:
+        # OpenObserve OTLP endpoint CIDR.
+        - ipBlock:
+            cidr: TBD-homelab
+      ports:
+        - port: 443
+          protocol: TCP
+    - to:
+        # Runtime JWKS endpoint CIDR; calls fail closed while it is unpublished.
+        - ipBlock:
+            cidr: TBD-homelab
+      ports:
+        - port: 443
+          protocol: TCP

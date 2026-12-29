@@ -1,0 +1,217 @@
+# Public hdm traffic terminates on apphost:8443. The LoadBalancer contains no
+# admin or health port; apphost-admin is reachable only inside the namespace.
+apiVersion: v1
+kind: Service
+metadata:
+  name: apphost
+  namespace: apphost-lab
+  labels:
+    app.kubernetes.io/name: apphost
+    app.kubernetes.io/part-of: apphost
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: apphost
+    app.kubernetes.io/part-of: apphost
+  ports:
+    - name: https
+      port: 443
+      targetPort: 8443
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: apphost-admin
+  namespace: apphost-lab
+  labels:
+    app.kubernetes.io/name: apphost
+    app.kubernetes.io/part-of: apphost
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: apphost
+    app.kubernetes.io/part-of: apphost
+  ports:
+    - name: admin
+      port: 9443
+      targetPort: 9443
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: apphost
+  namespace: apphost-lab
+  labels:
+    app.kubernetes.io/name: apphost
+    app.kubernetes.io/part-of: apphost
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: apphost
+      app.kubernetes.io/part-of: apphost
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: apphost
+        app.kubernetes.io/part-of: apphost
+    spec:
+      serviceAccountName: apphost
+      automountServiceAccountToken: false
+      # server.Run gives all three listeners one shared ten-second shutdown.
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: apphost
+          image: zot.home.laenen.ai/agent-runtime/apphost:lab-r1
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--dev-lab"]
+          env:
+            - name: APPHOST_PRODUCTION
+              value: "true"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: APPHOST_LISTEN
+              value: ":8443"
+            - name: APPHOST_ADMIN_LISTEN
+              value: ":9443"
+            # Kubelet probes arrive at the pod interface, not loopback.
+            - name: APPHOST_HEALTH_LISTEN
+              value: "$(POD_IP):9090"
+            - name: APPHOST_APPS_FILE
+              value: /etc/apphost/apps/apps.yaml
+            - name: APPHOST_ADMINS_FILE
+              value: /etc/apphost/admins/admins.yaml
+            - name: APPHOST_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: apphost-lab-pg
+                  key: database_url
+            - name: APPHOST_ADMIN_TLS_CERT_FILE
+              value: /etc/apphost/admin-tls/tls.crt
+            - name: APPHOST_ADMIN_TLS_KEY_FILE
+              value: /etc/apphost/admin-tls/tls.key
+            - name: APPHOST_BLOB_BACKEND
+              value: s3
+            - name: APPHOST_S3_CREDENTIALS_FILE
+              value: /etc/apphost/s3/credentials.json
+            - name: APPHOST_PAGE_TOKEN_KEY_FILE
+              value: /etc/apphost/page-key/page-token.key
+            - name: APPHOST_MAX_CONCURRENT_BUNDLES
+              value: "8"
+            - name: APPHOST_LOG_LEVEL
+              value: info
+          envFrom:
+            - configMapRef:
+                name: apphost-s3
+            # Homelab Flux owns this Secret. The deploy checks existence only.
+            - secretRef:
+                name: openobserve-otlp
+          ports:
+            - name: https
+              containerPort: 8443
+            - name: admin
+              containerPort: 9443
+            - name: health
+              containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 10
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: apps
+              mountPath: /etc/apphost/apps
+              readOnly: true
+            - name: admins
+              mountPath: /etc/apphost/admins
+              readOnly: true
+            - name: pg
+              mountPath: /etc/apphost/postgres
+              readOnly: true
+            - name: hdm-tls
+              mountPath: /etc/apphost/hdm-tls
+              readOnly: true
+            - name: admin-tls
+              mountPath: /etc/apphost/admin-tls
+              readOnly: true
+            - name: s3
+              mountPath: /etc/apphost/s3
+              readOnly: true
+            - name: page-key
+              mountPath: /etc/apphost/page-key
+              readOnly: true
+      volumes:
+        - name: apps
+          configMap:
+            name: apphost-apps
+        - name: admins
+          configMap:
+            name: apphost-admins
+        - name: pg
+          secret:
+            secretName: apphost-lab-pg
+            items:
+              - key: ca.crt
+                path: ca.crt
+        - name: hdm-tls
+          secret:
+            secretName: apphost-lab-hdm-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        - name: admin-tls
+          secret:
+            secretName: apphost-lab-admin-tls
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+              - key: ca.crt
+                path: ca.crt
+        - name: s3
+          secret:
+            secretName: apphost-lab-s3
+            items:
+              - key: credentials.json
+                path: credentials.json
+        - name: page-key
+          secret:
+            secretName: apphost-lab-page-key
+            items:
+              - key: page-token.key
+                path: page-token.key

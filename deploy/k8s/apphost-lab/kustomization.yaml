@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The apphost-lab namespace is homelab Flux territory: no Namespace and no
+# RBAC ships here. The deploy script also never creates those objects.
+namespace: apphost-lab
+generatorOptions:
+  disableNameSuffixHash: true
+resources:
+  - serviceaccount.yaml
+  - apphost-deployment.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: apphost-apps
+    files:
+      - apps.yaml
+  - name: apphost-admins
+    files:
+      - admins.yaml
+  - name: apphost-s3
+    envs:
+      - s3.env
+patches:
+  # This patch is the only file that carries the LoadBalancer address.
+  - path: apphost-lb-ip.patch.yaml
+# scripts/lab-apphost-build-push.sh rewrites this placeholder after BuildKit
+# returns the pushed digest. labguards refuses deployment until that happens.
+images:
+  - name: zot.home.laenen.ai/agent-runtime/apphost:lab-r1
+    digest: sha256:build-first

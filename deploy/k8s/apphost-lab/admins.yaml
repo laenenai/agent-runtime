@@ -1,0 +1,6 @@
+admins:
+  - name: lab-lead
+    # scripts/lab-apphost-deploy.sh replaces this in the rendered stream with
+    # the locally retained admin client certificate's SHA-256 leaf pin.
+    client_cert_sha256: "@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@"
+    grants: {hdm: [publish, approve, stop, keys]}

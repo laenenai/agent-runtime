@@ -7,21 +7,30 @@
 # probes can substitute a stub kubectl and a stub generator.
 # shellcheck shell=bash
 
-# secret_exists reports whether the namespace already holds secret $1.
+# secret_exists is tri-state: 0 means present, 1 means confirmed absent, and 2
+# means the API probe failed. Callers must never turn a probe failure into a
+# generation decision. Values are never requested or printed.
 secret_exists() {
   local found
-  found="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret "$1" -o name --ignore-not-found)"
+  if ! found="$(lab_run 30s "${kube[@]}" -n "$namespace" get secret "$1" -o name --ignore-not-found)"; then
+    return 2
+  fi
   [ -n "$found" ]
 }
 
 # require_group refuses a partially generated group: an existing member means
 # the group was provisioned once and must be deleted whole to rotate.
 require_group() {
-  local present=0 absent=0 name
+  local present=0 absent=0 name status
   for name in "$@"; do
     if secret_exists "$name"; then
       present=$((present + 1))
     else
+      status=$?
+      if [ "$status" -ne 1 ]; then
+        echo "lab runtime deploy: could not verify the generated Secret group ($*); refusing to regenerate after an API probe error" >&2
+        exit 1
+      fi
       absent=$((absent + 1))
     fi
   done
@@ -54,6 +63,41 @@ create_secret() {
   done
   lab_run 30s "${kube[@]}" -n "$namespace" create secret generic "$name" \
     "${args[@]}" --dry-run=client -o yaml | lab_run 60s "${kube[@]}" apply -f - >/dev/null
+}
+
+# require_existing_secrets checks only the presence of each named homelab-owned
+# Secret. Values are never fetched: secret_exists asks kubectl for -o name.
+require_existing_secrets() {
+  local name status
+  for name in "$@"; do
+    if secret_exists "$name"; then
+      continue
+    else
+      status=$?
+    fi
+    if [ "$status" -eq 1 ]; then
+      echo "lab deploy: required homelab Secret $name is missing in $namespace" >&2
+      return 1
+    fi
+    echo "lab deploy: could not verify the homelab Secret inventory in $namespace" >&2
+    return 1
+  done
+}
+
+# lab_ensure_generated_secret <name> <key> <dest> <generator command...>
+# Generate and apply one lab-owned Secret only when the group is absent. The
+# generator writes dest locally; create_secret carries it to kubectl by file and
+# stdin. Existing Secrets are preserved without running the generator again.
+lab_ensure_generated_secret() {
+  local name="$1" key="$2" dest="$3"
+  shift 3
+  if require_group "$name"; then
+    say "generating $name"
+    lab_run 60s "$@"
+    create_secret "$name" "f:$key=$dest"
+  else
+    say "reusing the existing $name"
+  fi
 }
 
 # lab_ensure_age_identity <dest> <generator command...>

@@ -446,6 +446,10 @@ for arg in "$@"; do
 done
 case "$verb" in
   get)
+    if [ "${LAB_KUBECTL_STUB_FAIL_GET:-}" = 1 ]; then
+      echo 'kubectl stub: simulated API probe failure' >&2
+      exit 1
+    fi
     name=
     prev=
     for arg in "$@"; do
@@ -468,6 +472,9 @@ case "$verb" in
     ;;
   apply)
     cat >/dev/null
+    if [ -n "${LAB_KUBECTL_STUB_APPLY_LOG:-}" ]; then
+      touch "$LAB_KUBECTL_STUB_APPLY_LOG"
+    fi
     ;;
   *)
     echo 'kubectl stub: unsupported invocation' >&2
@@ -666,8 +673,215 @@ fi
 if ! mise exec -- go run ./scripts/labguards commands \
   scripts/lab-build-push.sh scripts/lab-deploy.sh scripts/lab-baseline.sh scripts/lab-zot-login.sh \
   scripts/lab-finalize-measure.sh scripts/lab-runtime-build-push.sh scripts/lab-runtime-deploy.sh \
+  scripts/lab-apphost-build-push.sh scripts/lab-apphost-deploy.sh scripts/lab-apphost-smoke.sh \
   scripts/lib/lab-deploy.sh; then
   err 'a kubectl, docker or buildx invocation lacks its own timeout'
+fi
+
+# ---------------------------------------------------------------- apphost lab
+apphost_lab_dir=deploy/k8s/apphost-lab
+apphost_build=scripts/lab-apphost-build-push.sh
+apphost_deploy=scripts/lab-apphost-deploy.sh
+apphost_smoke=scripts/lab-apphost-smoke.sh
+apphost_lab_manifest="$test_work/apphost-lab-rendered.yaml"
+if ! kubectl kustomize "$apphost_lab_dir" > "$apphost_lab_manifest"; then
+  err 'could not render the apphost-lab manifests offline'
+else
+  apphost_guard_out="$test_work/apphost-lab-guard.out"
+  if mise exec -- go run ./scripts/labguards manifest "$apphost_lab_manifest" "$apphost_lab_dir" > "$apphost_guard_out" 2>&1; then
+    :
+  else
+    # A fresh checkout intentionally carries only the image, homelab-value and
+    # generated-admin-pin placeholders. Every other violation is a real defect.
+    apphost_guard_expected="$(grep -E 'image is not digest-pinned|forbidden setting (TBD-homelab|@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@)' "$apphost_guard_out" || true)"
+    apphost_guard_other="$(grep -vE 'image is not digest-pinned|forbidden setting (TBD-homelab|@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@)' "$apphost_guard_out" | grep -v '^exit status ' || true)"
+    if [ -z "$apphost_guard_expected" ] || [ -n "$apphost_guard_other" ]; then
+      err "apphost-lab manifests violate invariants beyond their declared placeholders: $(cat "$apphost_guard_out")"
+    fi
+  fi
+fi
+
+require_literal "$apphost_lab_dir/apphost.Dockerfile" 'CGO_ENABLED=0 GOOS=linux GOARCH=amd64'
+require_literal "$apphost_lab_dir/apphost.Dockerfile" '-X main.version=${VERSION}'
+require_literal "$apphost_lab_dir/apphost.Dockerfile" 'gcr.io/distroless/static-debian12:nonroot@sha256:'
+require_literal "$apphost_lab_dir/kustomization.yaml" 'namespace: apphost-lab'
+require_literal "$apphost_lab_dir/kustomization.yaml" 'zot.home.laenen.ai/agent-runtime/apphost:lab-r1'
+require_literal "$apphost_lab_dir/kustomization.yaml" 'digest: sha256:build-first'
+require_literal "$apphost_lab_dir/apps.yaml" 'issuer: https://hdm.apphost.home.laenen.ai'
+require_literal "$apphost_lab_dir/apps.yaml" 'deployment_id: agent-runtime:lab-pn55'
+require_literal "$apphost_lab_dir/apps.yaml" 'jwks_url: https://runtime-lab.home.laenen.ai/.well-known/apphost-jwks.json'
+require_literal "$apphost_lab_dir/admins.yaml" 'client_cert_sha256: "@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@"'
+require_literal "$apphost_lab_dir/admins.yaml" 'grants: {hdm: [publish, approve, stop, keys]}'
+for text in 'apply -f deploy/k8s/apphost-lab/namespace' 'kind: Namespace' 'kind: Role' 'kind: ClusterRole'; do
+  forbid_literal "$apphost_lab_dir/kustomization.yaml" "$text"
+done
+
+# shellcheck disable=SC2016
+for text in \
+  'lab_timeout_init' \
+  '--builder pn55-lab' \
+  '--platform linux/amd64' \
+  '. scripts/lab-zot-login.sh' \
+  'lab_zot_login "$HOME/.talos/pn55/zot-admin-password"' \
+  '-f "$manifests/apphost.Dockerfile"' \
+  'zot.home.laenen.ai/agent-runtime' \
+  'tag=lab-r1' \
+  'APPHOST_IMAGE=' \
+  'build/lab/apphost' \
+  '--push'; do
+  require_literal "$apphost_build" "$text"
+done
+for text in 'docker push' '--load' 'docker pull' 'buildx create' 'buildx rm' '--bootstrap' 'heavy_acquire'; do
+  forbid_literal "$apphost_build" "$text"
+done
+
+# shellcheck disable=SC2016
+for text in \
+  'lab_timeout_init' \
+  '. scripts/lib/lab-deploy.sh || exit 1' \
+  'umask 077' \
+  'namespace=apphost-lab' \
+  'build/lab/apphost' \
+  'require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-lab-hdm-tls' \
+  'lab_ensure_generated_secret apphost-lab-page-key page-token.key' \
+  'require_group apphost-lab-admin-tls' \
+  'openssl rand -out "$secret_work/page-token.key" 32' \
+  'create_secret apphost-lab-admin-tls' \
+  'admin-client.key' \
+  'lab-lead' \
+  'sed "s/@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@/$pin/g"' \
+  'mise exec -- go run ./scripts/labguards manifest' \
+  'lab_rendered_digests_ok "$rendered" APPHOST_IMAGE' \
+  'rollout status deployment/apphost' \
+  'date -u +%Y-%m-%dT%H:%M:%SZ' \
+  'apply -f - < "$rendered"'; do
+  require_literal "$apphost_deploy" "$text"
+done
+forbid_literal "$apphost_deploy" 'apply -f "$rendered"'
+for text in \
+  'create_secret apphost-lab-pg' \
+  'create_secret apphost-lab-s3' \
+  'create_secret apphost-lab-hdm-tls' \
+  'create_secret openobserve-otlp' \
+  'apply -f deploy/k8s/apphost-lab/namespace' \
+  'delete namespace' \
+  'kubectl config' \
+  '--from-literal' \
+  'set -x'; do
+  forbid_literal "$apphost_deploy" "$text"
+done
+
+# shellcheck disable=SC2016
+for text in \
+  'lab_timeout_init' \
+  'namespace=apphost-lab' \
+  'port-forward' \
+  '/readyz' \
+  '/admin/v1/whoami' \
+  'admin-client.crt' \
+  'admin-client.key' \
+  'hdm.apphost.home.laenen.ai' \
+  'unknown.apphost.home.laenen.ai' \
+  '%{http_code}' \
+  '--output /dev/null'; do
+  require_literal "$apphost_smoke" "$text"
+done
+for file in "$apphost_build" "$apphost_deploy" "$apphost_smoke"; do
+  if [ ! -x "$file" ]; then
+    err "$file is not executable (mode 100755 required)"
+  fi
+  if ! shellcheck "$file"; then
+    err "$file is not shellcheck clean"
+  fi
+done
+for task in 'lab:apphost:build-push' 'lab:apphost:deploy' 'lab:apphost:smoke'; do
+  require_literal mise.toml "$task"
+done
+
+# The deploy preflight and generate-only-if-missing decisions execute the real
+# shared helpers against the kubectl stub above. No cluster or real key is used.
+apphost_probe="$test_work/apphost-helper-probe.sh"
+cat > "$apphost_probe" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$1"
+state="$2"
+work="$3"
+cd "$repo"
+export PATH="$work:$PATH"
+export LAB_KUBECTL_STUB_STATE="$state"
+export AGE_GENERATOR_STUB_CALLS="$work/generator-calls"
+. scripts/lab-timeout.sh
+lab_timeout_init
+. scripts/lib/lab-deploy.sh
+kube=(kubectl --kubeconfig "$work/absent-kubeconfig" --request-timeout=20s)
+namespace=apphost-lab
+say() { :; }
+umask 077
+
+# Every homelab-owned Secret must exist before the deploy can proceed; only
+# existence is probed, never a Secret value.
+touch "$state/apphost-lab-pg" "$state/apphost-lab-s3" \
+  "$state/openobserve-otlp" "$state/apphost-lab-hdm-tls"
+if ! require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-lab-hdm-tls; then
+  echo 'apphost helper probe: complete homelab Secret inventory was refused' >&2
+  exit 1
+fi
+rm "$state/apphost-lab-s3"
+if require_existing_secrets apphost-lab-pg apphost-lab-s3 openobserve-otlp apphost-lab-hdm-tls >/dev/null 2>&1; then
+  echo 'apphost helper probe: a missing homelab Secret was accepted' >&2
+  exit 1
+fi
+
+# An existing generated page-key Secret is preserved without invoking the
+# generator. With it absent, exactly one generation and one stdin apply occurs.
+touch "$state/apphost-lab-page-key"
+lab_ensure_generated_secret apphost-lab-page-key page-token.key "$work/page-token.key" \
+  "$work/age-generator-stub" "$work/page-token.key"
+if [ -e "$AGE_GENERATOR_STUB_CALLS" ] || [ -e "$work/page-token.key" ]; then
+  echo 'apphost helper probe: an existing generated Secret was replaced' >&2
+  exit 1
+fi
+rm "$state/apphost-lab-page-key"
+lab_ensure_generated_secret apphost-lab-page-key page-token.key "$work/page-token.key" \
+  "$work/age-generator-stub" "$work/page-token.key"
+if [ "$(grep -c . "$AGE_GENERATOR_STUB_CALLS" || true)" -ne 1 ] || [ ! -s "$work/page-token.key" ]; then
+  echo 'apphost helper probe: a missing generated Secret was not created exactly once' >&2
+  exit 1
+fi
+
+# A failed API probe is not a confirmed absence. It must stop before either the
+# generator or apply, never regenerate a page key over an unreachable cluster.
+rm -f "$AGE_GENERATOR_STUB_CALLS" "$work/probe-error.key" "$work/apply-called"
+export LAB_KUBECTL_STUB_FAIL_GET=1
+export LAB_KUBECTL_STUB_APPLY_LOG="$work/apply-called"
+set +e
+(
+  lab_ensure_generated_secret apphost-lab-page-key page-token.key "$work/probe-error.key" \
+    "$work/age-generator-stub" "$work/probe-error.key"
+) >/dev/null 2>&1
+probe_error_status=$?
+set -e
+unset LAB_KUBECTL_STUB_FAIL_GET LAB_KUBECTL_STUB_APPLY_LOG
+if [ "$probe_error_status" -eq 0 ]; then
+  echo 'apphost helper probe: an API failure was treated as a confirmed absence' >&2
+  exit 1
+fi
+if [ -e "$AGE_GENERATOR_STUB_CALLS" ] || [ -e "$work/probe-error.key" ] || [ -e "$work/apply-called" ]; then
+  echo 'apphost helper probe: an API failure ran the generator or apply' >&2
+  exit 1
+fi
+EOF
+chmod 700 "$apphost_probe"
+mkdir -p "$test_work/apphost-probe"
+ln -s "$age_stub_bin/kubectl" "$test_work/apphost-probe/kubectl"
+ln -s "$age_stub_bin/age-generator-stub" "$test_work/apphost-probe/age-generator-stub"
+set +e
+apphost_probe_output="$(bash "$apphost_probe" "$PWD" "$age_stub_state" "$test_work/apphost-probe" 2>&1)"
+apphost_probe_status=$?
+set -e
+if [ "$apphost_probe_status" -ne 0 ]; then
+  err "apphost deploy helper probes failed: $apphost_probe_output"
 fi
 
 # The timeout wrapper itself must return promptly with an explicit error. This

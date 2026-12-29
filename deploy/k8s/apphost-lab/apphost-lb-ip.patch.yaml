@@ -1,0 +1,11 @@
+# The PN55 claims LoadBalancer addresses through Cilium LB-IPAM. This patch is
+# the one place the address appears; labguards refuses the homelab placeholder.
+apiVersion: v1
+kind: Service
+metadata:
+  name: apphost
+  namespace: apphost-lab
+  annotations:
+    lbipam.cilium.io/ips: "TBD-homelab"
+spec:
+  externalTrafficPolicy: Cluster

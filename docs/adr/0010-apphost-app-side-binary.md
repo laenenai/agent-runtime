@@ -75,6 +75,12 @@ The draft Architecture and API v1 decided one component per process and one bina
 
 - Configure SeaweedFS with `--s3-endpoint`, `--s3-bucket`, `--s3-region` and `--s3-credentials-file`. The bucket policy for those credentials must grant `s3:ListBucket` in addition to object reads and writes: without it, S3 answers `StatObject` for a missing key with 403, which `s3blob` reports as `ErrUnavailable`, so every first publish fails.
 
+### PN55 apphost lab
+
+- `apphost` runs in its own `apphost-lab` namespace. Homelab Flux owns that namespace and the `apphost-lab-pg`, `apphost-lab-s3`, `openobserve-otlp` and `apphost-lab-hdm-tls` Secrets; this repository's manifests and deploy script reference them but never create or modify them. The deploy script owns and preserves `apphost-lab-page-key` and `apphost-lab-admin-tls`. Homelab also supplies the plain S3 settings, LoadBalancer address and NetworkPolicy CIDRs currently marked `TBD-homelab`.
+- The admin listener is ClusterIP-only, reached through a bounded `kubectl port-forward` by `scripts/lab-apphost-smoke.sh`. Its lab CA, server certificate and pinned `lab-lead` client certificate are generated once. Client and CA private keys stay local under `build/lab/apphost/` with mode 0600; only the pinned client certificate grants `hdm` publish, approve, stop and key administration.
+- The configured runtime JWKS URL is intentionally not published yet. Constructing the verifier performs no fetch, so startup and readiness do not depend on it; delivery calls fail closed until runtime↔apphost token integration arrives.
+
 ## Alternatives considered
 
 - **A `serve apphost` component in the runtime binary.** Rejected: it would join the app side and the runtime side of the trust boundary in one process (see 1).

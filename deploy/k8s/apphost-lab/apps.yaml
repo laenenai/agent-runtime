@@ -1,0 +1,13 @@
+apps:
+  - name: hdm
+    issuer: https://hdm.apphost.home.laenen.ai
+    tls_cert_file: /etc/apphost/hdm-tls/tls.crt
+    tls_key_file: /etc/apphost/hdm-tls/tls.key
+    skills_audience: hdm-skills
+    runtimes:
+      - deployment_id: agent-runtime:lab-pn55
+        # The runtime does not publish this JWKS yet. Call tokens arrive with
+        # the runtime↔apphost integration; until then every delivery call
+        # fails closed. Verifier construction performs no JWKS fetch, so this
+        # unavailability blocks neither process startup nor readiness.
+        jwks_url: https://runtime-lab.home.laenen.ai/.well-known/apphost-jwks.json

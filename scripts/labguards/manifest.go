@@ -70,6 +70,10 @@ type labPolicy struct {
 	// so the inventory itself, not just the login shape, is guarded. A nil
 	// list does not check.
 	requiredDeployments []string
+	// apphostDeployment enables the single-binary apphost lab's process and
+	// container hardening checks. It is deliberately separate from the
+	// runtime's OpenBao rules: apphost has no Kubernetes credentials at all.
+	apphostDeployment bool
 }
 
 // serviceRules holds a namespace's Service invariants. A nil *serviceRules in
@@ -80,11 +84,15 @@ type serviceRules struct {
 	// spec.type LoadBalancer; every other Service stays cluster-internal.
 	loadBalancerName string
 	// loadBalancerAddress is the exact lbipam.cilium.io/ips value the
-	// rendered loadBalancerName Service must carry: the PN55 assigns the
-	// address through Cilium LB-IPAM's annotation, never through the
-	// deprecated spec.loadBalancerIP field, so the claim is the annotation
-	// and the annotation is exactly this one address.
+	// rendered loadBalancerName Service must carry when known. An empty value
+	// requires a non-empty claim; the apphost lab uses that form while its
+	// homelab address is still the separately refused TBD-homelab placeholder.
 	loadBalancerAddress string
+	// loadBalancerPorts, when non-nil, is the complete public port → targetPort
+	// mapping. It keeps admin and health listeners off the LoadBalancer even
+	// when a mutation hides one behind the public port number instead of adding
+	// a second port entry.
+	loadBalancerPorts map[int]int
 }
 
 // openBaoDeployment names one Deployment the policy holds to the lab's
@@ -209,6 +217,42 @@ var labPolicies = map[string]labPolicy{
 			envName:     "INPUT_AGE_IDENTITY_FILE",
 			path:        "/etc/agent-runtime/keys/input-age-identity.key",
 		},
+	},
+	"apphost-lab": {
+		// Homelab Flux owns the namespace and the four shared Secrets. This
+		// kit creates only apphost's own ServiceAccount, configuration,
+		// Services, Deployment and default-deny NetworkPolicy; in particular
+		// it never creates a Secret or any RBAC object.
+		allowNamespaceObject: false,
+		namespacedKinds: []string{
+			"ConfigMap", "Deployment", "NetworkPolicy", "Service", "ServiceAccount",
+		},
+		serviceAccounts: []string{"apphost"},
+		referenceableSecrets: map[string]bool{
+			// Homelab-owned, existence-checked but never read by the deploy.
+			"apphost-lab-pg":      true,
+			"apphost-lab-s3":      true,
+			"apphost-lab-hdm-tls": true,
+			// Generated once and preserved by scripts/lab-apphost-deploy.sh.
+			"apphost-lab-page-key":  true,
+			"apphost-lab-admin-tls": true,
+		},
+		referenceableConfigMaps: map[string]bool{
+			"apphost-apps":   true,
+			"apphost-admins": true,
+			"apphost-s3":     true,
+		},
+		envOnlySecrets: map[string]bool{"openobserve-otlp": true},
+		forbiddenSettings: []string{
+			"TBD-homelab",
+			"@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@",
+		},
+		services: &serviceRules{
+			loadBalancerName:  "apphost",
+			loadBalancerPorts: map[int]int{443: 8443},
+		},
+		requiredDeployments: []string{"apphost"},
+		apphostDeployment:   true,
 	},
 }
 
@@ -455,12 +499,14 @@ func auditNamespaces(g *guard, objects []map[string]any, source, ns string, poli
 func auditPolicyObjects(g *guard, objects []map[string]any, source, ns string, policy labPolicy) {
 	for _, object := range objects {
 		auditServiceAccount(g, object, source, ns, policy)
+		auditApphostServiceAccount(g, object, source, policy)
 		auditReferences(g, object, ns, policy)
 		auditForbiddenSettings(g, object, policy)
 		auditService(g, object, source, ns, policy)
 		auditDeploymentName(g, object, source, ns, policy)
 		auditOpenBaoLogin(g, object, source, ns, policy)
 		auditInputIdentity(g, object, source, ns, policy)
+		auditApphostDeployment(g, object, source, policy)
 	}
 }
 
@@ -478,6 +524,17 @@ func auditServiceAccount(g *guard, object map[string]any, source, ns string, pol
 	}
 	g.fail("%s: ServiceAccount/%s is not one of the %s service accounts %s",
 		source, name, ns, strings.Join(policy.serviceAccounts, ", "))
+}
+
+// auditApphostServiceAccount keeps apphost's only identity credential-free:
+// unlike the runtime workloads it has no OpenBao login and needs no token.
+func auditApphostServiceAccount(g *guard, object map[string]any, source string, policy labPolicy) {
+	if !policy.apphostDeployment || scalarString(object["kind"]) != "ServiceAccount" || objectName(object) != "apphost" {
+		return
+	}
+	if object["automountServiceAccountToken"] != false {
+		g.fail("%s: ServiceAccount/apphost automountServiceAccountToken must be false", source)
+	}
 }
 
 // auditService refuses the Service shapes the policy never allows, in the
@@ -502,8 +559,31 @@ func auditService(g *guard, object map[string]any, source, ns string, policy lab
 		if name != policy.services.loadBalancerName {
 			g.fail("%s is a LoadBalancer Service, but only Service/%s may be one in %s",
 				label, policy.services.loadBalancerName, ns)
+		} else if !loadBalancerPortsMatch(spec, policy.services.loadBalancerPorts) {
+			g.fail("%s: LoadBalancer Service/%s exposes a port outside the %s public HTTPS mapping", source, name, ns)
 		}
 	}
+}
+
+// loadBalancerPortsMatch compares the complete port and targetPort mapping;
+// a nil rule leaves older lab policies' port behavior unchanged.
+func loadBalancerPortsMatch(spec map[string]any, expected map[int]int) bool {
+	if expected == nil {
+		return true
+	}
+	ports, _ := spec["ports"].([]any)
+	if len(ports) != len(expected) {
+		return false
+	}
+	for _, item := range ports {
+		port, _ := item.(map[string]any)
+		public, publicOK := port["port"].(int)
+		target, targetOK := expected[public]
+		if !publicOK || !targetOK || port["targetPort"] != target {
+			return false
+		}
+	}
+	return true
 }
 
 // auditLoadBalancerClaim holds the rendered stream to the positive half of
@@ -526,10 +606,16 @@ func auditLoadBalancerClaim(g *guard, rendered []map[string]any, ns string, poli
 			g.fail("%s is not a LoadBalancer Service, but the %s policy requires the public gateway to stay one", label, ns)
 			return
 		}
-		if claim := scalarString(metadataAnnotations(object)[lbIPAMIPsAnnotation]); claim != policy.services.loadBalancerAddress {
+		claim := scalarString(metadataAnnotations(object)[lbIPAMIPsAnnotation])
+		if policy.services.loadBalancerAddress == "" {
+			if claim == "" {
+				g.fail("%s does not claim a LoadBalancer address through the %s annotation", label, lbIPAMIPsAnnotation)
+			}
+			return
+		}
+		if claim != policy.services.loadBalancerAddress {
 			g.fail("%s does not claim the address %s through the %s annotation",
 				label, strconv.Quote(policy.services.loadBalancerAddress), lbIPAMIPsAnnotation)
-			return
 		}
 		return
 	}
@@ -579,6 +665,112 @@ func auditRequiredDeployments(g *guard, rendered []map[string]any, ns string, po
 			g.fail("the rendered stream ships no Deployment/%s, but the %s policy requires it", required, ns)
 		}
 	}
+}
+
+// auditApphostDeployment enforces the apphost lab's complete process boundary.
+// The checks are positive rather than merely prohibitive: deleting a security
+// setting, probe, resource bound or production setting must fail closed just as
+// replacing it with an unsafe value does.
+func auditApphostDeployment(g *guard, object map[string]any, source string, policy labPolicy) {
+	if !policy.apphostDeployment || scalarString(object["kind"]) != "Deployment" || objectName(object) != "apphost" {
+		return
+	}
+	label := source + ": Deployment/apphost"
+	spec, _ := object["spec"].(map[string]any)
+	if spec["replicas"] != 1 {
+		g.fail("%s replicas must be 1", label)
+	}
+	pod := podSpec(object)
+	if pod == nil {
+		g.fail("%s ships no pod spec", label)
+		return
+	}
+	if scalarString(pod["serviceAccountName"]) != "apphost" {
+		g.fail("%s serviceAccountName must be apphost", label)
+	}
+	if pod["automountServiceAccountToken"] != false {
+		g.fail("%s automountServiceAccountToken must be false", label)
+	}
+	grace, graceOK := pod["terminationGracePeriodSeconds"].(int)
+	if !graceOK || grace < 15 {
+		g.fail("%s terminationGracePeriodSeconds must be at least 15", label)
+	}
+	podSecurity, _ := pod["securityContext"].(map[string]any)
+	if podSecurity["runAsNonRoot"] != true {
+		g.fail("%s runAsNonRoot must be true", label)
+	}
+	seccomp, _ := podSecurity["seccompProfile"].(map[string]any)
+	if scalarString(seccomp["type"]) != "RuntimeDefault" {
+		g.fail("%s seccompProfile.type must be RuntimeDefault", label)
+	}
+
+	containers, _ := pod["containers"].([]any)
+	var main map[string]any
+	for _, entry := range containers {
+		container, _ := entry.(map[string]any)
+		if scalarString(container["name"]) == "apphost" {
+			main = container
+			break
+		}
+	}
+	if main == nil {
+		g.fail("%s ships no container named apphost", label)
+		return
+	}
+	containerLabel := label + " container/apphost"
+	security, _ := main["securityContext"].(map[string]any)
+	if security["allowPrivilegeEscalation"] != false {
+		g.fail("%s allowPrivilegeEscalation must be false", containerLabel)
+	}
+	if security["readOnlyRootFilesystem"] != true {
+		g.fail("%s readOnlyRootFilesystem must be true", containerLabel)
+	}
+	capabilities, _ := security["capabilities"].(map[string]any)
+	if !dropsAllCapabilities(capabilities) || addsCapabilities(capabilities["add"]) {
+		g.fail("%s must drop ALL capabilities", containerLabel)
+	}
+	if !resourceBoundsPresent(main) {
+		g.fail("%s must set CPU and memory requests and limits", containerLabel)
+	}
+	env := containerEnv(main)
+	if env["APPHOST_PRODUCTION"] != "true" {
+		g.fail("%s APPHOST_PRODUCTION must be true", containerLabel)
+	}
+	if env["APPHOST_HEALTH_LISTEN"] != "$(POD_IP):9090" {
+		g.fail("%s APPHOST_HEALTH_LISTEN must be $(POD_IP):9090", containerLabel)
+	}
+	if !healthProbeMatches(main, "readinessProbe", "/readyz") {
+		g.fail("%s readiness probe must use /readyz on the health port", containerLabel)
+	}
+	if !healthProbeMatches(main, "livenessProbe", "/healthz") {
+		g.fail("%s liveness probe must use /healthz on the health port", containerLabel)
+	}
+}
+
+// resourceBoundsRequire all four ordinary apphost resource values. Their exact
+// lab sizing is tunable; silently dropping one is not.
+func resourceBoundsPresent(container map[string]any) bool {
+	resources, _ := container["resources"].(map[string]any)
+	for _, group := range []string{"requests", "limits"} {
+		bounds, _ := resources[group].(map[string]any)
+		for _, name := range []string{"cpu", "memory"} {
+			if scalarString(bounds[name]) == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// healthProbeMatches accepts either the named health port or its number, the
+// two equivalent ways a kubelet probe can address port 9090.
+func healthProbeMatches(container map[string]any, name, path string) bool {
+	probe, _ := container[name].(map[string]any)
+	get, _ := probe["httpGet"].(map[string]any)
+	if scalarString(get["path"]) != path {
+		return false
+	}
+	return get["port"] == "health" || get["port"] == 9090
 }
 
 // auditOpenBaoLogin holds every Deployment the policy lists to the lab's
