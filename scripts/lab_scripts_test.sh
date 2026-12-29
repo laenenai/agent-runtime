@@ -920,6 +920,182 @@ if [ "$apphost_probe_status" -ne 0 ]; then
   err "apphost deploy helper probes failed: $apphost_probe_output"
 fi
 
+# Private-key permissions are behaviour, not just source text. Execute a copy of
+# the real deploy flow in an isolated checkout with stand-in keys and stub tools.
+# The kubectl stub checks private files as they are consumed, before the later
+# re-run chmod can repair them; the assertions appended to the copy run before
+# the EXIT trap removes secret_work. The second run starts with 0644 admin keys
+# to prove that redeploying existing material repairs every one of them.
+apphost_private_mode_root="$test_work/apphost-private-mode-probes"
+apphost_private_mode_bin="$apphost_private_mode_root/bin"
+mkdir -p "$apphost_private_mode_bin"
+cat > "$apphost_private_mode_bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state="${LAB_KUBECTL_STUB_STATE:?LAB_KUBECTL_STUB_STATE is required}"
+mode() {
+  if stat -f %Lp "$1" >/dev/null 2>&1; then
+    stat -f %Lp "$1"
+  else
+    stat -c %a "$1"
+  fi
+}
+verb=
+for arg in "$@"; do
+  case "$arg" in
+    get|create|apply|kustomize|rollout) verb="$arg" ;;
+  esac
+done
+case "$verb" in
+  get)
+    name=
+    prev=
+    for arg in "$@"; do
+      if [ "$prev" = secret ]; then name="$arg"; fi
+      prev="$arg"
+    done
+    if [ -n "$name" ] && [ -e "$state/$name" ]; then
+      echo "secret/$name"
+    fi
+    ;;
+  create)
+    for arg in "$@"; do
+      case "$arg" in
+        --from-file=*.key=*)
+          file="${arg##*=}"
+          actual="$(mode "$file")"
+          if [ "$actual" != 600 ]; then
+            echo "kubectl stub: $file has mode $actual during Secret creation, want 600" >&2
+            exit 1
+          fi
+          ;;
+      esac
+    done
+    echo 'apiVersion: v1'
+    echo 'kind: Secret'
+    ;;
+  apply)
+    cat >/dev/null
+    ;;
+  kustomize)
+    echo 'client_cert_sha256: "@APPHOST_LAB_ADMIN_CLIENT_CERT_SHA256@"'
+    echo 'image: zot.home.laenen.ai/agent-runtime/apphost@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+    ;;
+  rollout)
+    ;;
+  *)
+    echo 'kubectl private-mode stub: unsupported invocation' >&2
+    exit 1
+    ;;
+esac
+EOF
+cat > "$apphost_private_mode_bin/openssl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+command_name="${1:?openssl private-mode stub needs a command}"
+out=
+prev=
+for arg in "$@"; do
+  if [ "$prev" = -out ]; then out="$arg"; fi
+  prev="$arg"
+done
+if [ "$command_name" = x509 ] && [ -z "$out" ]; then
+  printf 'stand-in DER certificate\n'
+elif [ -n "$out" ]; then
+  printf 'stand-in %s output\n' "$command_name" > "$out"
+else
+  echo 'openssl private-mode stub: unsupported invocation' >&2
+  exit 1
+fi
+EOF
+cat > "$apphost_private_mode_bin/mise" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = which ]; then
+  cd "$LAB_REAL_MISE_ROOT"
+  exec "$LAB_REAL_MISE" "$@"
+fi
+if [ "${1:-}" = exec ]; then
+  exit 0
+fi
+echo 'mise private-mode stub: unsupported invocation' >&2
+exit 1
+EOF
+chmod 700 "$apphost_private_mode_bin/kubectl" "$apphost_private_mode_bin/openssl" "$apphost_private_mode_bin/mise"
+
+apphost_private_mode_runner="$apphost_private_mode_root/run.sh"
+cat > "$apphost_private_mode_runner" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+repo="$1"
+scenario="$2"
+root="$3"
+stub_bin="$4"
+real_mise="$5"
+case "$scenario" in
+  generation|re-run) ;;
+  *) echo 'apphost private-mode probe: unknown scenario' >&2; exit 1 ;;
+esac
+mkdir -p "$root/scripts" "$root/state" "$root/build/lab/apphost"
+cp "$repo/scripts/lab-apphost-deploy.sh" "$root/scripts/lab-apphost-deploy.sh"
+ln -s "$repo/scripts/lab-timeout.sh" "$root/scripts/lab-timeout.sh"
+ln -s "$repo/scripts/lib" "$root/scripts/lib"
+printf 'stand-in kubeconfig\n' > "$root/kubeconfig"
+work="$root/build/lab/apphost"
+printf '%s\n' "APPHOST_IMAGE='zot.home.laenen.ai/agent-runtime/apphost:lab-r1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'" > "$work/apphost-image-digests.env"
+touch "$root/state/apphost-lab-pg" "$root/state/apphost-lab-s3" \
+  "$root/state/openobserve-otlp" "$root/state/apphost-hdm-tls"
+if [ "$scenario" = re-run ]; then
+  touch "$root/state/apphost-lab-admin-tls"
+  for file in admin-ca.key admin-ca.crt admin-server.key admin-server.crt admin-client.key admin-client.crt; do
+    printf 'stand-in admin material\n' > "$work/$file"
+  done
+  chmod 0644 "$work/admin-ca.key" "$work/admin-server.key" "$work/admin-client.key"
+fi
+cat >> "$root/scripts/lab-apphost-deploy.sh" <<'ASSERTIONS'
+apphost_private_mode() {
+  if stat -f %Lp "$1" >/dev/null 2>&1; then
+    stat -f %Lp "$1"
+  else
+    stat -c %a "$1"
+  fi
+}
+apphost_expect_mode() {
+  local file="$1" expected="$2" actual
+  actual="$(apphost_private_mode "$file")"
+  if [ "$actual" != "$expected" ]; then
+    echo "apphost private-mode probe: $file has final mode $actual, want $expected" >&2
+    exit 1
+  fi
+}
+for file in admin-ca.key admin-server.key admin-client.key; do
+  apphost_expect_mode "$work/$file" 600
+done
+apphost_expect_mode "$secret_work/page-token.key" 600
+apphost_expect_mode "$work" 700
+apphost_expect_mode "$secret_work" 700
+ASSERTIONS
+export PATH="$stub_bin:$PATH"
+export LAB_KUBECTL_STUB_STATE="$root/state"
+export LAB_REAL_MISE="$real_mise"
+export LAB_REAL_MISE_ROOT="$repo"
+export KUBECONFIG="$root/kubeconfig"
+export OPENSSL_BIN="$stub_bin/openssl"
+bash "$root/scripts/lab-apphost-deploy.sh"
+EOF
+chmod 700 "$apphost_private_mode_runner"
+for scenario in generation re-run; do
+  set +e
+  apphost_private_mode_output="$(bash "$apphost_private_mode_runner" \
+    "$PWD" "$scenario" "$apphost_private_mode_root/$scenario" \
+    "$apphost_private_mode_bin" "$(command -v mise)" 2>&1)"
+  apphost_private_mode_status=$?
+  set -e
+  if [ "$apphost_private_mode_status" -ne 0 ]; then
+    err "apphost deploy $scenario private-mode probe failed: $apphost_private_mode_output"
+  fi
+done
+
 # The timeout wrapper itself must return promptly with an explicit error. This
 # fails when the helper is absent or when it only wraps commands cosmetically.
 # shellcheck source=/dev/null
